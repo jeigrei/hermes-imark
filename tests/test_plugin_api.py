@@ -174,7 +174,7 @@ class PluginApiTests(unittest.TestCase):
         self.assertTrue(self.api_mod._safety_mod.__name__.startswith("_hermes_imark_plugin_"))
         self.assertTrue(self.api_mod._tools_mod.__name__.startswith("_hermes_imark_plugin_"))
 
-    def test_health_and_renderer_shell_404(self) -> None:
+    def test_health_and_unrelated_404(self) -> None:
         with (
             patch.object(self.api_mod._tools_mod, "_is_imark_app_installed", return_value=True),
             patch.object(self.api_mod.sys, "platform", "darwin"),
@@ -191,11 +191,41 @@ class PluginApiTests(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.json(), {"ok": True, "platform": "darwin", "appAvailable": False})
 
-        shell = self.client.get("/api/plugins/imark/renderer-shell")
-        self.assertEqual(shell.status_code, 404)
-
         fake_decide = self.client.post("/api/plugins/imark/review/decide", json={})
         self.assertEqual(fake_decide.status_code, 404)
+
+    def test_renderer_shell_absent_and_present(self) -> None:
+        absent_primary = self.tmp / "absent-dashboard" / "renderer-shell.html"
+        absent_fallback = self.tmp / "absent-renderer" / "shell.html"
+        with patch.object(
+            self.api_mod,
+            "_RENDERER_SHELL_CANDIDATES",
+            (absent_primary, absent_fallback),
+        ):
+            shell_404 = self.client.get("/api/plugins/imark/renderer-shell")
+            self.assertEqual(shell_404.status_code, 404)
+            self.assertEqual(
+                shell_404.json(),
+                {
+                    "ok": False,
+                    "error": "renderer_not_shipped",
+                    "message": "Imark renderer shell is not shipped yet.",
+                },
+            )
+
+        expected_html = "<!doctype html><html><body><div id='imark'>ok</div></body></html>\n"
+        present_fallback = self.tmp / "present-renderer" / "shell.html"
+        present_fallback.parent.mkdir(parents=True, exist_ok=True)
+        present_fallback.write_text(expected_html, encoding="utf-8")
+
+        with patch.object(
+            self.api_mod,
+            "_RENDERER_SHELL_CANDIDATES",
+            (absent_primary, present_fallback),
+        ):
+            shell_200 = self.client.get("/api/plugins/imark/renderer-shell")
+            self.assertEqual(shell_200.status_code, 200)
+            self.assertEqual(shell_200.json(), {"html": expected_html})
 
     def test_doc_read_notes_active_review_and_errors(self) -> None:
         doc = self._write_doc(
