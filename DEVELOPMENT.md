@@ -1,9 +1,11 @@
 # Python development and release tests
 
-The plugin is loaded directly from its directory by Hermes; `pyproject.toml` is
-only a non-packaged uv development project. It does **not** install the plugin
-or add PyPI runtime dependencies. Hermes supplies its own interpreter, FastAPI,
-and safety integration at runtime. Do not point uv at the live Hermes environment.
+The plugin is loaded directly from its directory by Hermes. The uv project and
+lock live under `dev/`, not at the plugin root: Hermes's installer reads a root
+`pyproject.toml` as a plugin package declaration. The development project does
+not install the plugin or add PyPI runtime dependencies. Hermes supplies its
+own interpreter, FastAPI, and safety integration at runtime. Do not point uv at
+the live Hermes environment.
 
 ## Supported interpreter
 
@@ -22,15 +24,15 @@ and outside Hermes's environment:
 
 ```sh
 export UV_PROJECT_ENVIRONMENT="$HOME/.cache/hermes-imark/test-venv"
-uv sync --locked --managed-python --python 3.14 --group test
+uv sync --project dev --locked --managed-python --python 3.14 --group test
 uv python find --managed-python 3.14
 "$UV_PROJECT_ENVIRONMENT/bin/python" --version
 "$UV_PROJECT_ENVIRONMENT/bin/python" -m playwright install chromium
 ```
 
 The environment must remain outside the plugin tree: Hermes packages prohibit
-internal symlinks, and virtual environments contain them. `uv.lock` pins test
-and transitive packages; changing dependencies requires `uv lock` and review.
+internal symlinks, and virtual environments contain them. `dev/uv.lock` pins test
+and transitive packages; changing dependencies requires `uv lock --project dev` and review.
 Playwright downloads its own browser to its cache. Node and npm are also needed:
 the release suite runs `npm ci --ignore-scripts` and rebuilds the renderer in a
 temporary copy, comparing it byte-for-byte to the committed distribution.
@@ -47,8 +49,10 @@ export HERMES_AGENT_SOURCE="$HOME/.hermes/hermes-agent"
 The runner creates temporary `HERMES_HOME` and `IMARK_PENDING_DIR` values
 before discovery and for all child processes; it does not use the live profile
 or pending directory. FastAPI/TestClient and the real
-`agent.file_safety` integration test are mandatory: unavailable, skipped, or
-failing integration makes the release command exit nonzero. Renderer build and
+`agent.file_safety` integration test and the real Hermes plugin-declaration
+check are mandatory: unavailable, skipped, or failing integration makes the
+release command exit nonzero. The declaration check verifies that Hermes sees
+no package installation or Python-version gate at the plugin root. Renderer build and
 browser tests are part of the suite. Platform-specific filesystem tests and
 optional upstream-Imark parity tests may skip when prerequisites are absent;
 inspect and report all skip reasons. To run the parity tests on machines without

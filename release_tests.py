@@ -8,18 +8,24 @@ import tempfile
 import unittest
 
 REAL_SAFETY_TEST = 'test_plugin_api.PluginApiTests.test_local_images_with_real_agent_file_safety'
+MANDATORY_TESTS = frozenset({
+    REAL_SAFETY_TEST,
+    'test_plugin_declaration.PluginDeclarationTests.test_real_hermes_plugin_declaration_has_no_package_or_python_gate',
+})
 
 
 class ReleaseResult(unittest.TextTestResult):
-    real_safety_passed = False
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed_mandatory = set()
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        if test.id() == REAL_SAFETY_TEST:
-            self.real_safety_passed = True
+        if test.id() in MANDATORY_TESTS:
+            self.passed_mandatory.add(test.id())
 
     def wasSuccessful(self):
-        return super().wasSuccessful() and self.real_safety_passed
+        return super().wasSuccessful() and MANDATORY_TESTS <= self.passed_mandatory
 
 
 def main():
@@ -31,8 +37,9 @@ def main():
         os.environ.pop('IMARK_SKIP_REPRO_BUILD', None)
         suite = unittest.defaultTestLoader.discover(str(root / 'tests'))
         result = unittest.TextTestRunner(verbosity=2, resultclass=ReleaseResult).run(suite)
-        if not result.real_safety_passed:
-            print('RELEASE GATE FAILED: real Hermes file safety test did not pass', file=sys.stderr)
+        missing = MANDATORY_TESTS - result.passed_mandatory
+        if missing:
+            print('RELEASE GATE FAILED: mandatory tests did not pass: ' + ', '.join(sorted(missing)), file=sys.stderr)
         return 0 if result.wasSuccessful() else 1
 
 
