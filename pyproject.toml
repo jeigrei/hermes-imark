@@ -1,0 +1,19 @@
+[project]
+name = "hermes-imark-dev"
+version = "0.0.0"
+description = "Development and test dependencies for the Imark Hermes plugin"
+requires-python = ">=3.14,<3.15"
+dependencies = []
+
+[dependency-groups]
+test = [
+  "fastapi==0.133.1",
+  "httpx==0.28.1",
+  "playwright==1.56.0",
+  "pydantic==2.14.1",
+  "ruamel-yaml==0.18.16",
+  "starlette==1.9.0",
+]
+
+[tool.uv]
+package = false

@@ -719,7 +719,7 @@ class PluginApiTests(unittest.TestCase):
         self.assertTrue(imgs["img/ok.avif"].startswith("data:image/avif;base64,"))
 
     def test_local_images_with_real_agent_file_safety(self) -> None:
-        hermes_repo = Path("/Users/example/.hermes/hermes-agent")
+        hermes_repo = Path(os.environ.get("HERMES_AGENT_SOURCE", Path.home() / ".hermes" / "hermes-agent")).expanduser().resolve()
         if not (hermes_repo / "agent" / "file_safety.py").is_file():
             self.skipTest("hermes-agent repo not present")
 
@@ -733,7 +733,7 @@ class PluginApiTests(unittest.TestCase):
         }
         try:
             real_fs = importlib.import_module("agent.file_safety")
-            self.assertIn("hermes-agent", str(getattr(real_fs, "__file__", "")))
+            self.assertEqual(Path(real_fs.__file__).resolve(), (hermes_repo / "agent" / "file_safety.py").resolve())
 
             img_dir = self.tmp / "real_fs" / "img"
             img_dir.mkdir(parents=True)
