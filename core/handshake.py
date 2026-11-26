@@ -20,8 +20,8 @@ import time
 from typing import Any, Callable, Sequence, cast
 import unicodedata
 
-from core.comments import OPEN_LINE, _attributes, format_notes, parse_notes
-from core.safety import (
+from .comments import OPEN_LINE, _attributes, format_notes, parse_notes
+from .safety import (
     ImarkError,
     SafetyError,
     Stamp,

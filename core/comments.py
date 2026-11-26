@@ -16,7 +16,7 @@ import time
 from typing import Any
 import unicodedata
 
-from core.safety import (
+from .safety import (
     FileChangedError,
     ImarkError,
     SafetyError,

@@ -1,0 +1,43 @@
+name: imark
+version: "0.1.0"
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.23.0"
+license: MIT
+author: Grayson Cupit
+homepage: https://github.com/jeigrei/hermes-imark
+description: "Review and annotate Markdown plans, specs, and docs in a docked Imark frame or macOS Imark.app — inline <!-- imark --> notes live inside the .md file."
+tags:
+  - markdown
+  - review
+  - annotations
+  - imark
+  - desktop-panel
+  - plans
+provides_tools:
+  - imark_open
+  - imark_review
+  - imark_notes
+  - imark_resolve
+provides_hooks:
+  - post_tool_call
+config_schema:
+  default_target:
+    type: str
+    choices:
+      - auto
+      - pane
+      - app
+    default: auto
+    label: "Default viewer"
+    description: "Open Markdown reviews in the Hermes Desktop Imark pane, macOS Imark.app, or auto (Desktop pane when attached, Imark.app on macOS CLI/TUI)."
+  author_name:
+    type: str
+    default: ""
+    label: "Author name (by=)"
+    description: "Name written to the by= attribute of new <!-- imark --> comments (defaults to OS username)."
+  auto_open_plans:
+    type: bool
+    default: false
+    label: "Auto-open written plan/spec .md files"
+    description: "Automatically open newly written *PLAN*.md / *SPEC*.md / *RFC*.md files in the Imark pane."
