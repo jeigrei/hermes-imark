@@ -1,0 +1,697 @@
+"""FastAPI dashboard adapter for hermes-imark, mounted at /api/plugins/imark/."""
+
+from __future__ import annotations
+
+import base64
+import errno
+import hashlib
+import importlib
+import importlib.util
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import threading
+from typing import Any, Callable, Coroutine
+from urllib.parse import unquote
+
+from fastapi import APIRouter, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict
+
+_PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_plugin_modules() -> tuple[Any, Any, Any, Any]:
+    """Import sibling plugin modules via package-relative imports without polluting sys.modules."""
+    try:
+        from .. import tools as tools_mod
+        from ..core import comments as comments_mod
+        from ..core import handshake as handshake_mod
+        from ..core import safety as safety_mod
+
+        return tools_mod, comments_mod, handshake_mod, safety_mod
+    except ImportError:
+        pass
+
+    init_path = _PLUGIN_ROOT / "__init__.py"
+    pkg_name: str | None = None
+    for mod_name, mod in list(sys.modules.items()):
+        if not (
+            mod_name.startswith("hermes_plugins.")
+            or mod_name.startswith("_hermes_imark_plugin")
+        ):
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == init_path:
+                pkg_name = mod_name
+                break
+        except OSError:
+            continue
+
+    if pkg_name is None:
+        digest = hashlib.sha256(str(_PLUGIN_ROOT).encode("utf-8")).hexdigest()[:12]
+        pkg_name = f"_hermes_imark_plugin_{digest}"
+        if pkg_name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(
+                pkg_name,
+                init_path,
+                submodule_search_locations=[str(_PLUGIN_ROOT)],
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load hermes-imark package from {_PLUGIN_ROOT}")
+            pkg = importlib.util.module_from_spec(spec)
+            pkg.__path__ = [str(_PLUGIN_ROOT)]  # type: ignore[attr-defined]
+            sys.modules[pkg_name] = pkg
+
+    tools_mod = importlib.import_module(f"{pkg_name}.tools")
+    comments_mod = importlib.import_module(f"{pkg_name}.core.comments")
+    handshake_mod = importlib.import_module(f"{pkg_name}.core.handshake")
+    safety_mod = importlib.import_module(f"{pkg_name}.core.safety")
+    return tools_mod, comments_mod, handshake_mod, safety_mod
+
+
+_tools_mod, _comments_mod, _handshake_mod, _safety_mod = _load_plugin_modules()
+
+
+class _ImarkRoute(APIRoute):
+    """Custom APIRoute that converts FastAPI/Pydantic 422 errors into 400 invalid_request without echoing input."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_route_handler = super().get_route_handler()
+
+        async def custom_route_handler(request: Request) -> Response:
+            try:
+                return await original_route_handler(request)
+            except RequestValidationError as exc:
+                fields: list[str] = []
+                for err in exc.errors():
+                    loc = err.get("loc") or ()
+                    if len(loc) == 2 and loc[0] == "body" and isinstance(loc[1], int):
+                        field_name = "body"
+                    else:
+                        parts = [str(part) for part in loc if part != "body"]
+                        field_name = ".".join(parts) if parts else "body"
+                    if field_name not in fields:
+                        fields.append(field_name)
+                field_list = ", ".join(fields) if fields else "request"
+                return _error_response(
+                    400,
+                    "invalid_request",
+                    f"Invalid request fields: {field_list}.",
+                )
+
+        return custom_route_handler
+
+
+router = APIRouter(route_class=_ImarkRoute)
+
+ALLOWED_IMAGE_MIMES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+}
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
+
+_RENDERER_SHELL_CANDIDATES = (
+    _PLUGIN_ROOT / "dashboard" / "renderer-shell.html",
+    _PLUGIN_ROOT / "renderer" / "dist" / "shell.html",
+)
+
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
+_HTML_IMAGE_RE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')""", re.IGNORECASE)
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+class StampPayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    size: int
+    mtime_ns: int
+
+
+class PathPayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+
+
+class DocSavePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+    text: str
+    stamp: StampPayload
+
+
+class CommentInsertPayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+    quote: str = ""
+    body: str = ""
+    color: str = "standard"
+    afterLine: int = 0
+    occurrence: int = 1
+    author: str = ""
+    scope: str = "block"
+    stamp: StampPayload
+
+
+class CommentUpdatePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+    start: int
+    end: int
+    body: str
+    color: str = "standard"
+    stamp: StampPayload
+
+
+class CommentRemovePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+    start: int
+    end: int
+    stamp: StampPayload
+
+
+class CommentResolvePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+    lines: list[int] | None = None
+    quotes: list[str] | None = None
+    date: str | None = None
+    stamp: StampPayload
+
+
+class TaskTogglePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+    line: int
+    checked: bool
+    stamp: StampPayload
+
+
+class DocUndoPayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    path: str
+    stamp: StampPayload
+
+
+def _error_response(status_code: int, error: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"ok": False, "error": error, "message": message},
+    )
+
+
+def _require_non_empty_path(raw_path: str) -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("Path must be a non-empty string.")
+    return raw_path
+
+
+def _stamp_arg(stamp: StampPayload) -> dict[str, int]:
+    return {"size": stamp.size, "mtime_ns": stamp.mtime_ns}
+
+
+_DOC_LOCKS_GUARD = threading.Lock()
+_DOC_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_doc_lock(canonical: Path) -> threading.Lock:
+    key = str(canonical)
+    with _DOC_LOCKS_GUARD:
+        lock = _DOC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DOC_LOCKS[key] = lock
+        return lock
+
+
+def _resolve_writable_canonical(raw_path: str) -> Path:
+    path = _require_non_empty_path(raw_path)
+    return _safety_mod.resolve_guarded_path(path, write=True)
+
+
+def _require_existing_doc(canonical: Path) -> Path:
+    if not canonical.exists():
+        raise FileNotFoundError(str(canonical))
+    return canonical
+
+
+def _validate_color(color: str) -> str:
+    if color != "standard" and color not in _comments_mod.NONSTANDARD_COLORS:
+        raise ValueError(
+            f"Invalid color {color!r}; expected 'standard' or one of {sorted(_comments_mod.NONSTANDARD_COLORS)}."
+        )
+    return color
+
+
+def _handle_core_exception(exc: Exception) -> JSONResponse:
+    if isinstance(exc, _safety_mod.SafetyError):
+        return _error_response(
+            403,
+            "safety_denied",
+            "Access denied by Hermes file safety policy.",
+        )
+    if isinstance(exc, (_safety_mod.FileChangedError, _comments_mod.UndoEmptyError)):
+        code = "undo_empty" if isinstance(exc, _comments_mod.UndoEmptyError) else "file_changed"
+        msg = (
+            "No undo snapshots available for this document."
+            if isinstance(exc, _comments_mod.UndoEmptyError)
+            else "Document changed or vanished since it was last read."
+        )
+        return _error_response(409, code, msg)
+    if isinstance(exc, _comments_mod.NotATaskError):
+        return _error_response(400, "not_a_task", str(exc))
+    if isinstance(exc, ValueError):
+        return _error_response(400, "invalid_request", str(exc))
+    if isinstance(exc, _safety_mod.UnreadableError):
+        cause = exc.__cause__
+        if isinstance(cause, FileNotFoundError) or getattr(cause, "errno", None) == errno.ENOENT:
+            return _error_response(404, "not_found", "Document not found.")
+        if isinstance(cause, PermissionError):
+            return _error_response(403, "safety_denied", "Document is not readable.")
+        return _error_response(400, "unreadable_file", "Document could not be decoded as UTF-8.")
+    if isinstance(exc, FileNotFoundError):
+        return _error_response(404, "not_found", "Document not found.")
+    if isinstance(exc, _safety_mod.ImarkError):
+        return _error_response(400, "imark_error", str(exc))
+    if isinstance(exc, OSError):
+        if exc.errno == errno.ENOENT:
+            return _error_response(404, "not_found", "Document not found.")
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return _error_response(403, "safety_denied", "Access denied.")
+        return _error_response(400, "io_error", "File operation failed.")
+    raise exc
+
+
+def _extract_image_sources(markdown: str) -> list[str]:
+    """Extract unique image target strings outside fenced code blocks."""
+    lines = markdown.split("\n")
+    fenced = _comments_mod._fenced_lines(lines)
+    prose = "\n".join(line for idx, line in enumerate(lines) if idx not in fenced)
+    seen: set[str] = set()
+    sources: list[str] = []
+    for match in _MD_IMAGE_RE.finditer(prose):
+        raw = match.group(1).strip()
+        if raw.startswith("<") and raw.endswith(">"):
+            raw = raw[1:-1].strip()
+        if raw and raw not in seen:
+            seen.add(raw)
+            sources.append(raw)
+    for match in _HTML_IMAGE_RE.finditer(prose):
+        raw = (match.group(1) or match.group(2) or "").strip()
+        if raw and raw not in seen:
+            seen.add(raw)
+            sources.append(raw)
+    return sources
+
+
+def _is_relative_image_ref(src: str) -> bool:
+    if not src or "\x00" in src:
+        return False
+    if src.startswith(("/", "\\", "~")):
+        return False
+    if _SCHEME_RE.match(src):
+        return False
+    return True
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """Sniff image MIME type from magic bytes; returns None if unrecognized."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if len(data) >= 12 and data[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+    return None
+
+
+def _resolve_local_images(canonical_doc: Path, markdown: str) -> dict[str, str]:
+    """Resolve relative images under Hermes read safety with MIME/size caps."""
+    read_guard, _ = _safety_mod._get_file_safety_guards()
+    doc_dir = canonical_doc.parent
+    total_bytes = 0
+    local_images: dict[str, str] = {}
+
+    open_flags = os.O_RDONLY
+    if hasattr(os, "O_NONBLOCK"):
+        open_flags |= os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+
+    for raw_src in _extract_image_sources(markdown):
+        if not _is_relative_image_ref(raw_src):
+            continue
+
+        clean_ref = unquote(raw_src.split("#", 1)[0].split("?", 1)[0]).strip()
+        if not _is_relative_image_ref(clean_ref):
+            continue
+
+        if read_guard(raw_src) or read_guard(clean_ref):
+            continue
+
+        candidate = doc_dir / clean_ref
+        abs_candidate = os.path.abspath(candidate)
+        if read_guard(abs_candidate):
+            continue
+        abs_suffix = Path(abs_candidate).suffix.lower()
+        if abs_suffix not in ALLOWED_IMAGE_MIMES:
+            continue
+
+        real_candidate = os.path.realpath(abs_candidate)
+        if read_guard(real_candidate):
+            continue
+        real_suffix = Path(real_candidate).suffix.lower()
+        if real_suffix not in ALLOWED_IMAGE_MIMES:
+            continue
+
+        mime = ALLOWED_IMAGE_MIMES[real_suffix]
+        fd = -1
+        try:
+            fd = os.open(real_candidate, open_flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                continue
+            if st.st_size > MAX_IMAGE_BYTES:
+                continue
+            if total_bytes + st.st_size > MAX_TOTAL_IMAGE_BYTES:
+                continue
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(MAX_IMAGE_BYTES + 1)
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        if len(data) > MAX_IMAGE_BYTES or total_bytes + len(data) > MAX_TOTAL_IMAGE_BYTES:
+            continue
+        sniffed_mime = _sniff_image_mime(data)
+        if sniffed_mime is None or sniffed_mime != mime:
+            continue
+
+        total_bytes += len(data)
+        encoded = base64.b64encode(data).decode("ascii")
+        local_images[raw_src] = f"data:{mime};base64,{encoded}"
+
+    return local_images
+
+
+def _find_active_review(canonical: Path) -> dict[str, Any] | None:
+    canon_str = str(canonical)
+    try:
+        reviews = _handshake_mod.recover_reviews(include_decided=True)
+    except (_handshake_mod.HandshakeError, OSError):
+        return None
+
+    for req, dec in reversed(reviews):
+        if str(req.canonical_path) == canon_str:
+            return {
+                "nonce": req.nonce,
+                "file": str(req.target),
+                "ephemeral": req.ephemeral,
+                "by": req.by,
+                "at": req.at,
+                "sessionId": req.session_id,
+                "status": "decided" if dec is not None else "pending",
+                "verdict": dec.verdict if dec is not None else None,
+            }
+    return None
+
+
+@router.get("/health")
+def get_health() -> dict[str, Any]:
+    app_available = sys.platform == "darwin" and bool(_tools_mod._is_imark_app_installed())
+    return {
+        "ok": True,
+        "platform": sys.platform,
+        "appAvailable": app_available,
+    }
+
+
+@router.get("/renderer-shell", response_model=None)
+def get_renderer_shell() -> dict[str, Any] | JSONResponse:
+    for candidate in _RENDERER_SHELL_CANDIDATES:
+        if candidate.is_file():
+            try:
+                return {"html": candidate.read_text(encoding="utf-8")}
+            except OSError:
+                break
+    return _error_response(404, "renderer_not_shipped", "Imark renderer shell is not shipped yet.")
+
+
+@router.post("/doc/read", response_model=None)
+def post_doc_read(payload: PathPayload) -> dict[str, Any] | JSONResponse:
+    try:
+        path = _require_non_empty_path(payload.path)
+        canonical, content, _, stamp = _safety_mod.read_guarded_text(path)
+        notes = _comments_mod.parse_notes(content)
+        active_review = _find_active_review(canonical)
+        local_images = _resolve_local_images(canonical, content)
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "content": content,
+        "stamp": stamp.to_dict(),
+        "notes": notes,
+        "activeReview": active_review,
+        "localImages": local_images,
+    }
+
+
+@router.post("/doc/save", response_model=None)
+def post_doc_save(payload: DocSavePayload) -> dict[str, Any] | JSONResponse:
+    try:
+        canonical = _resolve_writable_canonical(payload.path)
+        with _get_doc_lock(canonical):
+            _require_existing_doc(canonical)
+            res = _comments_mod.save_document(
+                canonical,
+                text=payload.text,
+                expected=_stamp_arg(payload.stamp),
+            )
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "stamp": res["stamp"].to_dict(),
+    }
+
+
+@router.post("/comment/insert", response_model=None)
+def post_comment_insert(payload: CommentInsertPayload) -> dict[str, Any] | JSONResponse:
+    try:
+        canonical = _resolve_writable_canonical(payload.path)
+        color = _validate_color(payload.color)
+        if payload.scope not in ("block", "file"):
+            raise ValueError("'scope' must be 'block' or 'file'.")
+        if payload.afterLine < 0:
+            raise ValueError("'afterLine' must be >= 0.")
+        if payload.occurrence < 1:
+            raise ValueError("'occurrence' must be >= 1.")
+        with _get_doc_lock(canonical):
+            _require_existing_doc(canonical)
+            res = _comments_mod.insert_note(
+                canonical,
+                quote=payload.quote,
+                body=payload.body,
+                color=color,
+                after_line=payload.afterLine,
+                occurrence=payload.occurrence,
+                author=payload.author,
+                scope=payload.scope,
+                expected=_stamp_arg(payload.stamp),
+            )
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "stamp": res["stamp"].to_dict(),
+        "index": res["index"],
+    }
+
+
+@router.post("/comment/update", response_model=None)
+def post_comment_update(payload: CommentUpdatePayload) -> dict[str, Any] | JSONResponse:
+    try:
+        canonical = _resolve_writable_canonical(payload.path)
+        color = _validate_color(payload.color)
+        if payload.start < 0 or payload.end < payload.start:
+            raise ValueError("'start' must be >= 0 and 'end' must be >= 'start'.")
+        with _get_doc_lock(canonical):
+            _require_existing_doc(canonical)
+            res = _comments_mod.update_note(
+                canonical,
+                start=payload.start,
+                end=payload.end,
+                body=payload.body,
+                color=color,
+                expected=_stamp_arg(payload.stamp),
+            )
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "stamp": res["stamp"].to_dict(),
+        "updated": res["updated"],
+    }
+
+
+@router.post("/comment/remove", response_model=None)
+def post_comment_remove(payload: CommentRemovePayload) -> dict[str, Any] | JSONResponse:
+    try:
+        canonical = _resolve_writable_canonical(payload.path)
+        if payload.start < 0 or payload.end < payload.start:
+            raise ValueError("'start' must be >= 0 and 'end' must be >= 'start'.")
+        with _get_doc_lock(canonical):
+            _require_existing_doc(canonical)
+            res = _comments_mod.remove_note(
+                canonical,
+                start=payload.start,
+                end=payload.end,
+                expected=_stamp_arg(payload.stamp),
+            )
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "stamp": res["stamp"].to_dict(),
+        "removed": res["removed"],
+    }
+
+
+@router.post("/comment/resolve", response_model=None)
+def post_comment_resolve(payload: CommentResolvePayload) -> dict[str, Any] | JSONResponse:
+    try:
+        canonical = _resolve_writable_canonical(payload.path)
+        zero_based_lines: list[int] | None = None
+        if payload.lines is not None:
+            zero_based_lines = []
+            for line_num in payload.lines:
+                if line_num < 1:
+                    raise ValueError("Each entry in 'lines' must be a 1-based integer >= 1.")
+                zero_based_lines.append(line_num - 1)
+        if not zero_based_lines and not payload.quotes:
+            raise ValueError("Provide at least one of 'lines' or 'quotes'.")
+        with _get_doc_lock(canonical):
+            _require_existing_doc(canonical)
+            res = _comments_mod.resolve_notes(
+                canonical,
+                lines=zero_based_lines,
+                quotes=payload.quotes,
+                date=payload.date,
+                expected=_stamp_arg(payload.stamp),
+            )
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "stamp": res["stamp"].to_dict(),
+        "resolvedCount": res["resolved_count"],
+        "resolvedLines": [idx + 1 for idx in res["resolved_lines"]],
+    }
+
+
+@router.post("/task/toggle", response_model=None)
+def post_task_toggle(payload: TaskTogglePayload) -> dict[str, Any] | JSONResponse:
+    try:
+        canonical = _resolve_writable_canonical(payload.path)
+        if payload.line < 0:
+            raise ValueError("'line' must be >= 0.")
+        with _get_doc_lock(canonical):
+            _require_existing_doc(canonical)
+            res = _comments_mod.set_task(
+                canonical,
+                line=payload.line,
+                checked=payload.checked,
+                expected=_stamp_arg(payload.stamp),
+            )
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "stamp": res["stamp"].to_dict(),
+        "line": res["line"],
+        "checked": res["checked"],
+    }
+
+
+@router.post("/doc/undo", response_model=None)
+def post_doc_undo(payload: DocUndoPayload) -> dict[str, Any] | JSONResponse:
+    try:
+        canonical = _resolve_writable_canonical(payload.path)
+        expected_stamp = _safety_mod.coerce_stamp(_stamp_arg(payload.stamp))
+        with _get_doc_lock(canonical):
+            _require_existing_doc(canonical)
+            _safety_mod.verify_stamp(canonical, expected_stamp)
+            res = _comments_mod.undo(
+                canonical,
+                expected=None,
+            )
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "stamp": res["stamp"].to_dict(),
+        "restored": res["restored"],
+    }
+
+
+@router.post("/app/open", response_model=None)
+def post_app_open(payload: PathPayload) -> dict[str, Any] | JSONResponse:
+    try:
+        path = _require_non_empty_path(payload.path)
+        canonical, _, _, _ = _safety_mod.read_guarded_text(path)
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    err_code, err_msg = _tools_mod._launch_imark_app(canonical)
+    if err_code is not None:
+        if err_code == "platform_unsupported":
+            return _error_response(400, err_code, err_msg or "Native Imark.app requires macOS.")
+        if err_code == "app_not_found":
+            return _error_response(404, err_code, err_msg or "Imark.app is not installed.")
+        return _error_response(500, err_code, err_msg or "Failed to launch Imark.app.")
+
+    return {
+        "ok": True,
+        "opened": True,
+        "target": "app",
+    }
