@@ -1,0 +1,227 @@
+import * as esbuild from 'esbuild'
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const OUT = 'dist'
+mkdirSync(OUT, { recursive: true })
+
+const sharedMermaid = {
+  name: 'shared-mermaid',
+  setup(build) {
+    build.onResolve({ filter: /^mermaid$/ }, () => ({ path: 'mermaid', namespace: 'shared-mermaid' }))
+    build.onLoad({ filter: /.*/, namespace: 'shared-mermaid' }, () => ({
+      contents: 'const mermaid = window.imarkMermaid\nexport default mermaid\n',
+      loader: 'js',
+    }))
+  },
+}
+
+const pageKatex = {
+  name: 'page-katex',
+  setup(build) {
+    build.onResolve({ filter: /^katex$/ }, () => ({ path: 'katex', namespace: 'page-katex' }))
+    build.onLoad({ filter: /.*/, namespace: 'page-katex' }, () => ({
+      contents: 'const katex = globalThis.imarkKatex\nexport default katex\n',
+      loader: 'js',
+    }))
+  },
+}
+
+const mermaid = await esbuild.build({
+  entryPoints: { mermaid: 'src/mermaid-global.js' },
+  plugins: [pageKatex],
+  bundle: true,
+  minify: false,
+  format: 'iife',
+  target: ['safari17', 'chrome120'],
+  outdir: OUT,
+  legalComments: 'inline',
+  logLevel: 'warning',
+  metafile: true,
+})
+
+const result = await esbuild.build({
+  entryPoints: ['src/main.js'],
+  bundle: true,
+  minify: false,
+  format: 'iife',
+  target: ['safari17', 'chrome120'],
+  outfile: `${OUT}/bundle.js`,
+  plugins: [sharedMermaid],
+  loader: {
+    '.woff2': 'dataurl',
+    '.woff': 'dataurl',
+    '.ttf': 'dataurl',
+  },
+  legalComments: 'inline',
+  logLevel: 'warning',
+  metafile: true,
+})
+
+// Keep only woff2 font data URLs in bundle.css (all modern browsers/Chromium/WebKit support woff2),
+// keeping the readable CSS bundle compact and well under the 64 MB repo budget.
+const bundleCssPath = `${OUT}/bundle.css`
+const rawCss = readFileSync(bundleCssPath, 'utf8')
+const compactCss = rawCss.replace(
+  /,url\(data:font\/(?:woff|ttf);base64,[A-Za-z0-9+/=]*\) format\("(?:woff|truetype)"\)/g,
+  '',
+)
+writeFileSync(bundleCssPath, compactCss, 'utf8')
+
+const mermaidJs = readFileSync(`${OUT}/mermaid.js`, 'utf8')
+const bundleJs = readFileSync(`${OUT}/bundle.js`, 'utf8')
+
+// Escape script-closing tags, script-opening tags, and HTML comment openers before inline
+// embedding so no HTML script/style interpolation or parser-state injection can occur.
+const escapeInlineScript = (code) =>
+  code
+    .replace(/<!--/g, '\\x3c!--')
+    .replace(/<\/script/gi, '\\x3c/script')
+    .replace(/<script/gi, '\\x3cscript')
+const escapeInlineStyle = (css) => css.replace(/<\/style/gi, '\\3c /style')
+
+const mermaidInline = `\n${escapeInlineScript(mermaidJs)}\n    `
+const bundleInline = `\n${escapeInlineScript(bundleJs)}\n    `
+const sha256Base64 = (text) => createHash('sha256').update(text, 'utf8').digest('base64')
+const scriptHashes = [
+  `'sha256-${sha256Base64(mermaidInline)}'`,
+  `'sha256-${sha256Base64(bundleInline)}'`,
+]
+
+const CSP = [
+  "default-src 'none'",
+  'img-src data:',
+  "style-src 'unsafe-inline'",
+  'font-src data:',
+  `script-src ${scriptHashes.join(' ')}`,
+  "connect-src 'none'",
+  "frame-src 'none'",
+  "object-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join('; ') + ';'
+
+const mitNotice = existsSync('LICENSE')
+  ? readFileSync('LICENSE', 'utf8').trim().replace(/-->/g, '-- >')
+  : 'MIT License'
+
+const shellHtml = `<!doctype html>
+<!--
+${mitNotice}
+
+Third-party dependency licences are listed in THIRD-PARTY.md (dist/THIRD-PARTY.md).
+-->
+<html lang="en" data-width="normal">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="${CSP}" />
+    <title>Imark</title>
+    <style>
+${escapeInlineStyle(compactCss)}
+    </style>
+  </head>
+  <body>
+    <main id="content"></main>
+    <script>${mermaidInline}</script>
+    <script>${bundleInline}</script>
+  </body>
+</html>
+`
+writeFileSync(`${OUT}/shell.html`, shellHtml, 'utf8')
+
+// Generate third-party license notices from the exact esbuild metafiles.
+const meta = {
+  inputs: { ...mermaid.metafile.inputs, ...result.metafile.inputs },
+  outputs: { ...mermaid.metafile.outputs, ...result.metafile.outputs },
+}
+writeFileSync('.esbuild-meta.json', JSON.stringify(meta))
+
+function bundledPackages(inputs) {
+  const names = new Set()
+  for (const input of Object.keys(inputs)) {
+    const at = input.lastIndexOf('node_modules/')
+    if (at < 0) continue
+    const rest = input.slice(at + 'node_modules/'.length).split('/')
+    names.add(rest[0].startsWith('@') ? `${rest[0]}/${rest[1]}` : rest[0])
+  }
+  return names
+}
+
+function* walkNodeModules(dir) {
+  if (!existsSync(dir)) return
+  for (const entry of readdirSync(dir)) {
+    if (entry.startsWith('.')) continue
+    const full = join(dir, entry)
+    if (entry.startsWith('@')) {
+      yield* walkNodeModules(full)
+      continue
+    }
+    const manifest = join(full, 'package.json')
+    if (existsSync(manifest)) yield { dir: full, manifest }
+  }
+}
+
+const LICENCE_NAME_RE = /^(?:LICENSE|LICENCE|COPYING|UNLICENSE)(?:[.-].*)?$/i
+function readLicenceText(dir) {
+  const entries = readdirSync(dir)
+    .filter((name) => LICENCE_NAME_RE.test(name))
+    .sort((a, b) => a.length - b.length || a.localeCompare(b))
+  for (const name of entries) {
+    const full = join(dir, name)
+    if (!statSync(full).isFile()) continue
+    const text = readFileSync(full, 'utf8').trim().replace(/[ \t]+$/gm, '')
+    if (text) return text
+  }
+  return ''
+}
+
+function fenced(text) {
+  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length))
+  const fence = '`'.repeat(longest + 1)
+  return `${fence}\n${text}\n${fence}`
+}
+
+const inBundle = bundledPackages(meta.inputs)
+const found = new Map()
+for (const { dir, manifest } of walkNodeModules('node_modules')) {
+  const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+  if (!pkg.name || !inBundle.has(pkg.name) || found.has(pkg.name)) continue
+  const licence = typeof pkg.license === 'string' ? pkg.license : pkg.license?.type ?? 'see text'
+  const url = pkg.homepage ?? pkg.repository?.url?.replace(/^git\+|\.git$/g, '') ?? ''
+  found.set(pkg.name, {
+    name: pkg.name,
+    version: pkg.version ?? '',
+    licence,
+    url,
+    text: readLicenceText(dir),
+  })
+}
+
+const list = [...found.values()].sort((a, b) => a.name.localeCompare(b.name))
+const thirdPartyMd = `# Third-party licences
+
+This bundle includes the permissive third-party packages below (upstream Imark
+MIT License + bundled dependencies). Generated by \`renderer/build.mjs\`.
+
+${list.length} packages: ${[...new Set(list.map((p) => p.licence))].sort().join(', ')}.
+
+${list
+  .map(
+    (p) => `## ${p.name} ${p.version}
+
+${p.licence}${p.url ? ` · ${p.url}` : ''}
+
+${p.text ? fenced(p.text) : '_No licence text shipped with the package._'}`,
+  )
+  .join('\n\n')}
+`
+
+writeFileSync('THIRD-PARTY.md', thirdPartyMd, 'utf8')
+writeFileSync(`${OUT}/THIRD-PARTY.md`, thirdPartyMd, 'utf8')
+if (existsSync('LICENSE')) {
+  copyFileSync('LICENSE', `${OUT}/LICENSE`)
+}
+
+console.log(`renderer → ${OUT}/{shell.html,mermaid.js,bundle.js,bundle.css,THIRD-PARTY.md,LICENSE} (${list.length} packages)`)

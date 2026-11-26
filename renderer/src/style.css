@@ -1,0 +1,1240 @@
+@import 'katex/dist/katex.min.css';
+@import './tokens.css';
+
+* { box-sizing: border-box; }
+
+html {
+  /* Left unpainted until Swift sets the theme on the first render: the web
+     view draws no background of its own, so the native window shows through
+     and there is no white flash before a dark document appears. */
+  background: transparent;
+  /* Native scrollbars only; the chrome around this view is real AppKit. */
+  -webkit-text-size-adjust: 100%;
+}
+
+html[data-theme] { background: var(--bg); }
+
+body {
+  margin: 0;
+  /* The toolbar stands on the top of this page, so the first line starts below
+     it. Set by Swift from the window's safe area — a hard-coded number is wrong
+     the moment the toolbar changes height, which it does in full screen. */
+  /* Wider on the right than on the left: a note's dot hangs 24px past the end
+     of its block, and macOS lays its scrollbar over the last 15px of the
+     window. At an even margin the two met and the dots came out clipped —
+     which only showed at full width, where there is no leftover column to
+     hide in. */
+  padding:
+    calc(var(--step) * 8 + var(--top-inset, 0px))
+    calc(var(--step) * 12)
+    calc(var(--step) * 24)
+    calc(var(--step) * 8);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: var(--size-body);
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+#content {
+  max-width: var(--measure);
+  margin: 0 auto;
+}
+
+/* --------------------------------------------------------------- headings */
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.012em;
+  margin: calc(var(--step) * 10) 0 calc(var(--step) * 4);
+  scroll-margin-top: calc(var(--step) * 6);
+}
+
+h1 { font-size: 32px; letter-spacing: -0.02em; }
+h2 { font-size: 24px; }
+h3 { font-size: 19px; }
+h4 { font-size: 16px; }
+h5, h6 { font-size: 15px; color: var(--secondary); }
+
+h1:first-child, h2:first-child { margin-top: 0; }
+
+/* A hairline under H2 gives the eye a section break without a heavy rule. */
+h2 {
+  padding-bottom: calc(var(--step) * 2);
+  border-bottom: 1px solid var(--border);
+}
+
+/* ------------------------------------------------------------------ text */
+
+p, ul, ol, dl, blockquote, table, pre { margin: 0 0 calc(var(--step) * 5); }
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+a:hover { border-bottom-color: var(--accent); }
+
+a.wikilink { border-bottom-style: dashed; }
+
+a.wikilink[data-missing='true'] {
+  color: #d0342c;
+  border-bottom-color: color-mix(in srgb, #d0342c 50%, transparent);
+  cursor: default;
+}
+
+strong { font-weight: 600; }
+
+mark {
+  background: var(--accent-soft);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 3px;
+}
+
+/* Search hits: all of them tinted, the current one loud. */
+mark.find {
+  background: color-mix(in srgb, #f5a524 45%, transparent);
+  padding: 0 1px;
+  border-radius: 2px;
+  transition: background 120ms ease;
+}
+
+mark.find.is-active {
+  background: #f5a524;
+  color: #1d1d1f;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: calc(var(--step) * 10) 0;
+}
+
+ul, ol { padding-left: calc(var(--step) * 6); }
+li { margin-bottom: calc(var(--step) * 1.5); }
+li::marker { color: var(--secondary); }
+
+blockquote {
+  padding-left: calc(var(--step) * 5);
+  border-left: 3px solid var(--border);
+  color: var(--secondary);
+}
+
+blockquote > :last-child { margin-bottom: 0; }
+
+/* ------------------------------------------------------------- task lists */
+
+.task-list-item { list-style: none; }
+
+.task-list-item input[type='checkbox'] {
+  cursor: pointer;
+  margin-right: calc(var(--step) * 2);
+  margin-left: calc(var(--step) * -6);
+  accent-color: var(--accent);
+  vertical-align: baseline;
+}
+
+/* Quick Look draws the boxes but cannot write the tick anywhere. */
+.task-list-item input[type='checkbox']:disabled { cursor: default; }
+
+/* ----------------------------------------------------------------- tables */
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14.5px;
+  display: block;
+  overflow-x: auto;
+}
+
+th, td {
+  padding: calc(var(--step) * 2) calc(var(--step) * 3);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  font-weight: 600;
+  color: var(--secondary);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border-bottom-width: 1.5px;
+}
+
+/* ------------------------------------------------------------------ code */
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background: var(--code-bg);
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+
+.code-wrap {
+  position: relative;
+  margin-bottom: calc(var(--step) * 5);
+}
+
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: calc(var(--step) * 4);
+  overflow-x: auto;
+  margin: 0;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+/* A diff, read the way a diff is read: the whole row carries the colour, and
+   the old and new line numbers run down the side. Same green and red as the
+   note palette, so nothing new enters the window — and the same two the review
+   buttons use, where they also mean accepted and sent back. */
+.diff-block {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.55;
+  padding: calc(var(--step) * 2) 0;
+}
+
+.diff-row {
+  display: grid;
+  grid-template-columns: 3.5ch 3.5ch 1fr;
+  gap: calc(var(--step) * 2);
+  padding: 0 calc(var(--step) * 3);
+  min-width: max-content;
+}
+
+.diff-row code {
+  background: none;
+  padding: 0;
+  white-space: pre;
+}
+
+/* Not selectable, and never copied. Selecting three rows to comment on them
+   would otherwise put the line numbers in the quote, and the quote is what
+   has to match the file. */
+.diff-num {
+  user-select: none;
+  -webkit-user-select: none;
+  text-align: right;
+  color: var(--secondary);
+  opacity: 0.55;
+}
+
+/* Mixed into the page background rather than used flat: at full strength the
+   note red is a colour you write in, and a whole row of it is a wall. */
+.diff-add { background: color-mix(in srgb, var(--note-green) 13%, transparent); }
+.diff-del { background: color-mix(in srgb, var(--note-red) 13%, transparent); }
+
+/* The row carries the colour; the code does not. Tinting both put green text
+   on a green field, which is the one combination that makes a diff harder to
+   read than leaving it alone. Only the marker takes the colour, so a row still
+   says which it is when the tints are washed out by a light theme. */
+.diff-add code::first-letter { color: var(--note-green); font-weight: 600; }
+.diff-del code::first-letter { color: var(--note-red); font-weight: 600; }
+
+/* The @@ line says where you are in the file, which is navigation rather than
+   change — it takes the accent, not one of the two verdict colours. */
+.diff-hunk {
+  background: var(--accent-soft);
+  color: var(--secondary);
+}
+
+.diff-meta code { color: var(--secondary); }
+
+.copy-btn {
+  position: absolute;
+  top: calc(var(--step) * 2);
+  right: calc(var(--step) * 2);
+  padding: 3px 9px;
+  font-family: var(--font-body);
+  font-size: 11.5px;
+  color: var(--secondary);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  cursor: pointer;
+}
+
+.code-wrap:hover .copy-btn { opacity: 1; }
+.copy-btn:hover { color: var(--text); }
+
+/* Syntax colours are defined here rather than importing a highlight.js theme,
+   so light and dark stay on the same palette as the rest of the app. */
+.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section, .hljs-doctag,
+.hljs-name, .hljs-strong { color: var(--syn-keyword); }
+.hljs-string, .hljs-attr, .hljs-symbol, .hljs-bullet, .hljs-addition,
+.hljs-quote { color: var(--syn-string); }
+.hljs-comment, .hljs-meta { color: var(--syn-comment); font-style: italic; }
+.hljs-number, .hljs-regexp, .hljs-link, .hljs-deletion { color: var(--syn-number); }
+.hljs-title, .hljs-class .hljs-title, .hljs-type { color: var(--text); font-weight: 600; }
+.hljs-built_in, .hljs-variable, .hljs-template-variable { color: var(--text); }
+.hljs-emphasis { font-style: italic; }
+
+/* ---------------------------------------------------------- front matter */
+
+.front-matter {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: calc(var(--step) * 6) calc(var(--step) * 7);
+  margin-bottom: calc(var(--step) * 10);
+}
+
+.fm-title {
+  font-size: 34px;
+  margin: 0;
+  letter-spacing: -0.022em;
+}
+
+.fm-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(var(--step) * 2);
+  margin: calc(var(--step) * 4) 0 0;
+}
+
+.fm-row {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--step) * 1.5);
+  padding: calc(var(--step) * 1.5) calc(var(--step) * 3);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12.5px;
+}
+
+.fm-row dt { color: var(--secondary); }
+.fm-row dt::after { content: ':'; }
+.fm-row dd { margin: 0; color: var(--text); }
+
+.fm-chip + .fm-chip::before { content: ', '; color: var(--secondary); }
+
+/* Put away from the View menu. The card is still in the page — the document
+   underneath it is untouched, so nothing anchored in it moves. */
+:root[data-front-matter='hidden'] .front-matter { display: none; }
+
+/* -------------------------------------------------------------- diagrams */
+
+.mermaid-block {
+  margin: calc(var(--step) * 6) 0;
+  text-align: center;
+  overflow-x: auto;
+}
+
+/* At the diagram's own size, which Mermaid draws for 14px labels, and grown
+   with the text from there. Wider than the column, the block scrolls sideways;
+   squeezed into it, a wide diagram's labels came out a few pixels tall. */
+.mermaid-block svg {
+  display: block;
+  margin: 0 auto;
+  width: calc(var(--size-body) / 16 * var(--natural-width, 0));
+  max-width: none;
+  height: auto;
+}
+
+.mermaid-block.is-rendered svg { cursor: zoom-in; }
+
+/* -------------------------------------------------------- diagram viewer */
+
+.diagram-viewer {
+  position: fixed;
+  /* Under the toolbar, not behind it: the controls of a sheet you cannot see
+     the top of are not much of a sheet. */
+  inset: var(--top-inset, 0px) 0 0 0;
+  z-index: 20;
+  /* Opaque: the document showing through competes with the diagram's own
+     lines, which are the same colours. */
+  background: var(--bg);
+  outline: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.diagram-viewer[hidden] { display: none; }
+
+.diagram-viewer-stage {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+
+.diagram-viewer-stage.dragging { cursor: grabbing; }
+
+.diagram-viewer-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+.diagram-viewer-canvas svg { display: block; }
+
+.diagram-viewer-controls {
+  position: absolute;
+  bottom: calc(var(--step) * 5);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+}
+
+.diagram-viewer-controls button {
+  min-width: 32px;
+  padding: 4px 10px;
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.diagram-viewer-controls button:hover { background: var(--code-bg); }
+.diagram-viewer-controls .diagram-viewer-readout { min-width: 56px; font-variant-numeric: tabular-nums; color: var(--secondary); }
+
+.diagram-error {
+  text-align: left;
+  padding: calc(var(--step) * 4);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  color: var(--secondary);
+  font-size: 13px;
+}
+
+.diagram-error pre {
+  background: none;
+  border: 0;
+  padding: calc(var(--step) * 2) 0 0;
+  font-size: 12px;
+}
+
+/* ----------------------------------------------------------------- media */
+
+img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius);
+}
+
+/* Remote images never load — flag it rather than showing a broken icon. */
+img[data-blocked] {
+  display: inline-block;
+  min-width: 120px;
+  padding: calc(var(--step) * 4);
+  border: 1px dashed var(--border);
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+/* ------------------------------------------------------------- footnotes */
+
+.footnotes {
+  margin-top: calc(var(--step) * 12);
+  padding-top: calc(var(--step) * 4);
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+  color: var(--secondary);
+}
+
+/* ------------------------------------------------------------------ math */
+
+.katex { font-size: 1.05em; }
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+/* A display equation written inside a sentence is a span, not a paragraph, so
+   that the sentence around it is not cut in two. It still owns its own line. */
+.katex-block { display: block; }
+/* The message KaTeX leaves in place of a formula it could not read. */
+.katex-error { color: var(--note-red); }
+
+/* --------------------------------------------------- Quick Look preview */
+
+:root[data-preview='true'] body {
+  /* Same asymmetry as the window, and for the same reason: the dots are still
+     shown here — you cannot press them, but you can see there are notes — and
+     at an even margin they hung off the edge of the panel. */
+  padding:
+    calc(var(--step) * 10)
+    calc(var(--step) * 10)
+    calc(var(--step) * 10)
+    calc(var(--step) * 6);
+  font-size: 14px;
+}
+
+/* The extension listens to none of the page's messages, so a link to a site, a
+   file or a wiki page would light up under the pointer and go nowhere. A link
+   to a heading or a footnote never leaves the page — it is the jump the rail
+   already makes — so those still answer. A wiki link's href is a bare `#`,
+   which is why it is named on its own. */
+:root[data-preview='true'] a:not([href^='#']),
+:root[data-preview='true'] a[data-wikilink] { pointer-events: none; }
+:root[data-preview='true'] .fm-title { font-size: 26px; }
+:root[data-preview='true'] h1 { font-size: 26px; }
+:root[data-preview='true'] h2 { font-size: 20px; }
+:root[data-preview='true'] h3 { font-size: 17px; }
+
+/* ----------------------------------------------------------------- print */
+
+@media print {
+  :root { --measure: none; }
+  body { padding: 0; background: #fff; color: #000; }
+  .copy-btn { display: none; }
+  pre, .front-matter { background: #fafafa; }
+  h2 { break-after: avoid; }
+  pre, table, .mermaid-block { break-inside: avoid; }
+  /* Paper does not scroll sideways. */
+  .mermaid-block svg { max-width: 100%; }
+  .diagram-viewer { display: none; }
+}
+
+/* ------------------------------------------------------------------ rail */
+
+/* Quick Look has no room for a sidebar, so the document collapses into a
+   column of ticks pinned to the left edge. Hidden everywhere else. */
+.rail {
+  display: none;
+  position: fixed;
+  /* Centred in what you can see, not in the window: the toolbar covers the top
+     of the page, so a rail centred on the viewport sits high and its first
+     ticks hide behind the bar. */
+  top: calc(50% + var(--top-inset, 0px) / 2);
+  transform: translateY(-50%);
+  width: 40px;
+  max-height: 94vh;
+  overflow: hidden;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  /* Rows are contiguous rather than spaced: the whole rail is then one strip of
+     hit areas with no dead pixels between them, and the pointer-to-row maths in
+     main.js is exactly `y / row height`. Set per document from there. */
+  gap: 0;
+  z-index: 6;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:root[data-rail] .rail { display: flex; }
+:root[data-rail='left'] .rail { left: 0; align-items: flex-start; }
+:root[data-rail='right'] .rail { right: 0; align-items: flex-end; }
+
+/* Transparent row that owns the hit area; the dash inside is what you see.
+   Fixed height, never stretched — letting these grow spreads the ticks over
+   the whole panel and the funnel stops reading as one shape. */
+.rail-tick {
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: var(--rail-row, 11px);   /* set per document by main.js */
+  width: 100%;
+}
+
+:root[data-rail='left'] .rail-tick { padding-left: 11px; }
+/* Mirrored so the marks grow away from the text, not into it. */
+:root[data-rail='right'] .rail-tick { padding-right: 11px; justify-content: flex-end; }
+
+.rail-tick i {
+  display: block;
+  width: 9px;
+  height: 2px;
+  border-radius: 1px;
+  /* Monochrome, like the app icon — the accent is loud enough to pull the eye
+     away from the text it is meant to be indexing. */
+  background: var(--text);
+  opacity: 0.3;
+  transition:
+    width 260ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.rail-tick.is-active i {
+  height: 3px;
+  border-radius: 1.5px;
+}
+
+/* Under the pointer the easing shortens rather than disappearing: none at all
+   reads as jitter, the full curve reads as lag. */
+.rail.is-scrubbing .rail-tick i {
+  transition:
+    width 90ms linear,
+    opacity 90ms linear;
+}
+
+/* ------------------------------------------------------------- rail tip */
+
+.rail-tip,
+.note-tip {
+  position: fixed;
+  width: 276px;
+  padding: 15px 17px 16px;
+  /* Solid, not glassy. Anything translucent lets the document read straight
+     through the card and neither one is legible — and in a panel this small
+     the card is on top of text every single time. */
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 0.18),
+    0 12px 32px -8px rgb(0 0 0 / 0.34),
+    0 32px 64px -24px rgb(0 0 0 / 0.4);
+  display: flex;
+  flex-direction: column;
+  opacity: 0;
+  transition:
+    opacity 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    /* Glides along the rail instead of teleporting between ticks. */
+    top 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+  z-index: 7;
+}
+
+/* Both cards sit outboard of whatever rails are on that edge. The headings
+   card was placed when its rail was flush to zero; the notes rail now takes
+   the first 20pt, so both move over by that much. */
+:root[data-note-rail][data-rail='left'] .rail-tip,
+:root[data-note-rail][data-rail='left'] .note-tip { left: 66px; }
+
+:root[data-rail='left'] .rail-tip {
+  left: 46px;
+  transform: translateX(-6px) scale(0.98);
+  transform-origin: left center;
+}
+
+:root[data-rail='right'] .rail-tip {
+  right: 46px;
+  transform: translateX(6px) scale(0.98);
+  transform-origin: right center;
+}
+
+.rail-tip.is-visible,
+.note-tip.is-visible {
+  opacity: 1;
+  transform: none;
+}
+
+.rail-tip em {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--secondary);
+  opacity: 0.75;
+  margin-bottom: 7px;
+}
+
+.rail-tip strong {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.011em;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.rail-tip span {
+  margin-top: 7px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* The rail overlaps the reading column, so give the text somewhere to be. */
+:root[data-rail='left'] body { padding-left: calc(var(--step) * 15); }
+:root[data-rail='right'] body { padding-right: calc(var(--step) * 15); }
+
+/* ------------------------------------------------------------ empty file */
+
+.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 60vh;
+  color: var(--secondary);
+  font-size: 14px;
+}
+
+/* ------------------------------------------------------------- comments */
+
+[data-color='amber'] { --note: var(--note-amber); }
+[data-color='green'] { --note: var(--note-green); }
+[data-color='blue'] { --note: var(--note-blue); }
+[data-color='red'] { --note: var(--note-red); }
+
+/* Wrapping every commented block is what lets the dot and the card be placed
+   against it — a table or a list will not take stray children of its own. */
+/* A block carrying a note of its own. Weak on purpose: it has to survive being
+   a whole table or a long paragraph, where the same strength that reads as a
+   highlight on one line reads as a different theme on twenty. The bar down the
+   left is what actually says "this one" — the wash alone is too quiet to find
+   when you are scrolling. */
+.note-block {
+  background: color-mix(in srgb, var(--note) 8%, transparent);
+  box-shadow: inset 3px 0 0 0 var(--note);
+  border-radius: 4px;
+  padding: calc(var(--step) * 2) calc(var(--step) * 3);
+  margin-left: calc(var(--step) * -3);
+}
+
+/* One item of a list, or one cell of a table, carrying a note of its own. The
+   same idea as .note-block and quieter still: it sits inside a block that may
+   already be washed, and the bar down the left has a column rule and a bullet
+   to share the space with. */
+.note-piece {
+  background: color-mix(in srgb, var(--note) 10%, transparent);
+  box-shadow: inset 2px 0 0 0 var(--note);
+  border-radius: 3px;
+}
+
+/* The words of such a note are the whole of the piece, and the wash already
+   says so. Underlining them as well draws a line under an entire table row. */
+.note-anchor.is-whole {
+  background: none;
+  border-bottom: 0;
+}
+
+/* Notes about the document itself, above everything. They have nothing in the
+   page to point at, so unlike every other card these are open from the start —
+   one that had to be found by clicking would never be read. */
+.file-notes {
+  position: relative;
+  margin: 0 0 calc(var(--step) * 6) 0;
+  padding-left: calc(var(--step) * 3);
+  border-left: 3px solid var(--note);
+}
+
+.file-notes .note-card.is-file {
+  position: static;
+  width: auto;
+  margin: 0 0 calc(var(--step) * 2) 0;
+  box-shadow: none;
+}
+
+.note-dot.file { display: none; }
+
+.note-holder {
+  position: relative;
+}
+
+.note-anchor {
+  background: color-mix(in srgb, var(--note) 16%, transparent);
+  border-bottom: 1.5px solid var(--note);
+  border-radius: 2px;
+  padding: 0 1px;
+  cursor: pointer;
+}
+
+/* The words of a resolved note keep only a trace of the underline: the record
+   is in the margin, and prose that stayed highlighted would still read as an
+   open question. */
+.note-anchor.is-resolved {
+  background: transparent;
+  border-bottom-color: color-mix(in srgb, var(--note) 35%, transparent);
+}
+
+/* The `+` in the left margin, on the block under the pointer. One button that
+   moves, so it is fixed to the viewport rather than to the page. */
+.block-plus {
+  position: fixed;
+  z-index: 8;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  /* Centring the line box is not centring the glyph: `+` is drawn on the maths
+     axis, which leaves it 2.8px lower than it looks like it should be. The
+     padding takes that back off the bottom, measured rather than guessed. */
+  box-sizing: border-box;
+  padding: 0 0 2.8px;
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1;
+  color: var(--bg);
+  background: var(--accent);
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  opacity: 0.5;
+  transition: opacity 100ms ease;
+}
+
+.block-plus:hover { opacity: 1; }
+
+/* Belt and braces with the guard in the mousemove handler: the preview panel
+   has nothing to write to, and a `+` there is a promise the panel cannot keep. */
+:root[data-preview='true'] .block-plus { display: none !important; }
+:root[data-commenting='false'] .block-plus { display: none !important; }
+
+/* What the note will attach to. Shown while the pointer is on the `+` and kept
+   while the popover is open: a note about to be written into a file should say
+   where it is going before it goes. */
+.block-target {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-radius: 4px;
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+/* Stronger once the pointer is actually on the `+`, so the difference between
+   "you are near this block" and "this is the one about to be written to" is
+   visible without reading anything. */
+.block-armed {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+/* A note written by the `+` has no quote to underline, so the dot is all there
+   is to see. Filled, not hollow like an orphan's: nothing is missing. */
+.note-dot.block {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--note) 30%, transparent);
+}
+
+.note-dot {
+  position: absolute;
+  top: 2px;
+  right: calc(var(--step) * -6);
+  width: 11px;
+  height: 11px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--note);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+  /* Above the card, which overlaps it — the dot is also how you close it. */
+  z-index: 6;
+}
+
+.note-dot:hover,
+.note-dot.open {
+  transform: scale(1.35);
+}
+
+/* An orphan has lost the words it pointed at. Hollow rather than hidden: the
+   note is still there and still worth reading, it just has no exact place. */
+.note-dot.orphan {
+  background: transparent;
+  border: 1.5px solid var(--secondary);
+}
+
+/* A resolved note was acted on. It stays — it is the record of what was asked
+   — but faded, because it is no longer asking anybody for anything. */
+.note-dot.is-resolved {
+  opacity: 0.4;
+}
+
+.note-card.is-resolved {
+  opacity: 0.65;
+}
+
+/* Floats over the right edge of the text rather than beside it. A reading
+   column is centred and rarely leaves 250px of clear margin, so a card that
+   insisted on free space would drop below the paragraph every time — which is
+   the permanent side column this was meant to avoid. */
+.note-card {
+  position: absolute;
+  top: 0;
+  /* Stops short of the dots rather than reaching past them: the dot is what
+     opened the card and what closes it again, so it cannot be underneath it. */
+  right: calc(var(--step) * -2);
+  width: 250px;
+  z-index: 8;
+  padding: calc(var(--step) * 3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 22px rgb(0 0 0 / 12%);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Genuinely narrow — Quick Look, a split window — so overlapping would bury
+   the paragraph entirely. Sit under it instead. */
+.note-card.below {
+  right: auto;
+  position: static;
+  width: auto;
+  margin: calc(var(--step) * 3) 0;
+}
+
+/* The byline carries the note's colour, the same as it does on the rail card.
+   It is the only line in the card that can, and without it a note in the list
+   of five is the only place the colour shows. */
+.note-card header {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--note);
+  margin-bottom: calc(var(--step) * 2);
+}
+
+.note-card .note-text {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+
+.note-card .note-orphan {
+  margin: 0 0 calc(var(--step) * 2);
+  padding-bottom: calc(var(--step) * 2);
+  border-bottom: 1px solid var(--border);
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+/* Quick Look is a reading panel: show that a note is there, but the panel is
+   too narrow to open cards in and nothing in it is clickable anyway. */
+:root[data-preview='true'] .note-dot { pointer-events: none; }
+:root[data-preview='true'] .note-card { display: none; }
+
+/* Review mode: every note open at once, under the block it belongs to. Reads
+   the way the file itself reads in a plain-text editor. */
+:root[data-notes='all'] .note-card {
+  border-left: 2px solid var(--note);
+  box-shadow: none;
+}
+
+:root[data-notes='all'] .note-dot {
+  transform: none;
+}
+
+/* Edit and delete, at the foot of the card. Only visible once you are looking
+   at the note, so five open cards are not five pairs of buttons competing for
+   attention. */
+/* Always there, never revealed on hover. A control you have to go looking for
+   is one most people never find — and these two are the whole answer to "can I
+   change this?". They are quiet enough at rest to stay out of the reading. */
+.note-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-top: calc(var(--step) * 2);
+}
+
+.note-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--secondary);
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.note-action:hover {
+  background: var(--code-bg);
+  color: var(--text);
+}
+
+.note-delete:hover {
+  color: #d9544f;
+}
+
+/* ------------------------------------------------------- comments rail */
+
+/* Outboard of the outline, on the same edge. Both rails answer "where do I go
+   next", and splitting them across the window made you look in two places. The
+   marks sit where the notes are in the document rather than spread evenly —
+   three notes clustered in one section is worth seeing. */
+/* Left at the top of the viewport because the marks inside are positioned in
+   viewport coordinates, read off the outline ticks. Keeping them clear of the
+   toolbar is `placeMarks`' job, not this one's. */
+.note-rail {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 20px;
+  z-index: 7;
+  pointer-events: none;
+}
+
+.note-mark {
+  position: absolute;
+  left: 5px;
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--note);
+  opacity: 0.6;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.note-mark:hover,
+.note-mark.is-active {
+  opacity: 1;
+  transform: scale(1.45);
+}
+
+.note-mark.orphan {
+  background: transparent;
+  border: 1px solid var(--secondary);
+}
+
+/* The outline rail steps aside to make room, and the text follows it. */
+:root[data-note-rail][data-rail='left'] .rail { left: 20px; }
+:root[data-note-rail][data-rail='left'] body { padding-left: calc(var(--step) * 20); }
+:root[data-note-rail]:not([data-rail]) body { padding-left: calc(var(--step) * 6); }
+
+/* Quick Look is a reading panel and nothing in it is clickable. */
+:root[data-preview='true'] .note-rail { display: none; }
+
+/* Whether the section you are about to jump to has been commented on. The dot
+   is the same one that marks a note in the margin, so it reads as the same
+   thing rather than as a new kind of badge. */
+.rail-tip-notes {
+  font-style: normal;
+  margin-left: 7px;
+  color: var(--accent);
+}
+
+.rail-tip-notes::before {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 1px;
+}
+
+
+/* Sits just outside the notes rail, on the same edge. Narrower than the
+   headings card because a note is a sentence, not a section. */
+.note-tip {
+  width: 250px;
+  padding: 12px 14px 13px;
+  /* Clear of the notes rail. When the outline rail is there too, both cards
+     have to clear both rails — see below. */
+  left: 26px;
+  transform: translateX(-6px) scale(0.98);
+  transform-origin: left center;
+  gap: 5px;
+}
+
+.note-tip em {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--note);
+}
+
+.note-tip strong {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.note-tip span {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.note-tip b {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--secondary);
+  opacity: 0.75;
+}
+
+/* ----------------------------------------------------- in-frame popover */
+
+.comment-popover {
+  position: fixed;
+  z-index: 400;
+  width: 280px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, sans-serif);
+}
+
+.comment-popover[hidden] {
+  display: none;
+}
+
+.comment-popover.is-action {
+  width: auto;
+  padding: 4px;
+  border-radius: 8px;
+}
+
+.cp-action-row[hidden],
+.cp-composer[hidden] {
+  display: none;
+}
+
+.cp-action-row {
+  display: flex;
+  align-items: center;
+}
+
+.cp-trigger {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: none;
+  background: var(--accent);
+  color: #fff;
+}
+
+.cp-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cp-quote {
+  font-size: 11.5px;
+  color: var(--secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cp-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 54px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.cp-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.cp-colors {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cp-color {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  background: var(--note);
+}
+
+.cp-color[data-color='amber'] { background: var(--note-amber); }
+.cp-color[data-color='green'] { background: var(--note-green); }
+.cp-color[data-color='blue'] { background: var(--note-blue); }
+.cp-color[data-color='red'] { background: var(--note-red); }
+
+.cp-color[aria-pressed='true'] {
+  border-color: var(--text);
+  transform: scale(1.12);
+}
+
+.cp-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.cp-cancel,
+.cp-submit {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+}
+
+.cp-submit {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+img[data-blocked-image='true'] {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px dashed var(--border);
+  color: var(--secondary);
+  font-size: 12px;
+}
