@@ -14,6 +14,7 @@ import tempfile
 import threading
 import types
 from typing import Any
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -141,6 +142,31 @@ class PluginApiTests(unittest.TestCase):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
         return p
+
+    def _post_bounded(self, endpoint: str, payload: dict[str, Any], fifo_path: Path, timeout: float = 5.0) -> Any:
+        result_box: list[Any] = []
+        error_box: list[BaseException] = []
+
+        def _do_post() -> None:
+            try:
+                result_box.append(self.client.post(f"/api/plugins/imark{endpoint}", json=payload))
+            except BaseException as exc:  # pragma: no cover
+                error_box.append(exc)
+
+        worker = threading.Thread(target=_do_post, daemon=True)
+        worker.start()
+        worker.join(timeout=timeout)
+        if worker.is_alive():
+            try:
+                fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
+            worker.join(timeout=2.0)
+            self.fail(f"POST {endpoint} hung on FIFO path {fifo_path.name}")
+        if error_box:
+            raise error_box[0]
+        return result_box[0]
 
     def test_manifest_and_isolation_imports(self) -> None:
         manifest = json.loads((REPO_ROOT / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
@@ -650,30 +676,7 @@ class PluginApiTests(unittest.TestCase):
             ),
         )
 
-        result_box: list[Any] = []
-        error_box: list[BaseException] = []
-
-        def _do_read() -> None:
-            try:
-                result_box.append(self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)}))
-            except BaseException as exc:  # pragma: no cover
-                error_box.append(exc)
-
-        reader = threading.Thread(target=_do_read, daemon=True)
-        reader.start()
-        reader.join(timeout=5.0)
-        if reader.is_alive():
-            try:
-                fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
-                os.close(fd)
-            except OSError:
-                pass
-            reader.join(timeout=2.0)
-            self.fail("POST /doc/read hung on FIFO image path")
-        if error_box:
-            raise error_box[0]
-
-        r = result_box[0]
+        r = self._post_bounded("/doc/read", {"path": str(doc)}, fifo_path)
         self.assertEqual(r.status_code, 200)
         imgs = r.json()["localImages"]
         self.assertEqual(
@@ -714,13 +717,14 @@ class PluginApiTests(unittest.TestCase):
             guarded_png = tokens_dir / "tok.png"
             guarded_png.write_bytes(b"\x89PNG\r\n\x1a\nTOKEN-IN-GUARDED-DIR")
             os.link(guarded_png, img_dir / "hard_tok.png")
-            os.mkfifo(img_dir / "pipe.png")
+            fifo_path = img_dir / "pipe.png"
+            os.mkfifo(fifo_path)
 
             doc = self._write_doc(
                 "real_fs/doc.md",
                 "![v](img/valid.png)\n![b](img/bom.png)\n![h](img/hard_auth.png)\n![ht](img/hard_tok.png)\n![p](img/pipe.png)\n",
             )
-            r = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)})
+            r = self._post_bounded("/doc/read", {"path": str(doc)}, fifo_path)
             self.assertEqual(r.status_code, 200)
             self.assertEqual(list(r.json()["localImages"].keys()), ["img/valid.png"])
         finally:
@@ -822,3 +826,161 @@ class PluginApiTests(unittest.TestCase):
 
         mix_notes = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc_mix)}).json()["notes"]
         self.assertEqual(len(mix_notes), expected_inserts)
+
+    def test_doc_read_app_open_and_mutations_reject_md_hardlink_and_fifo(self) -> None:
+        secret = self._write_doc(".ssh/secret.md", "# Secret\n\nToken.\n")
+        hard = self.tmp / "hard_secret.md"
+        os.link(secret, hard)
+
+        with patch.object(self.api_mod._tools_mod.subprocess, "run") as mock_run:
+            r_read = self.client.post("/api/plugins/imark/doc/read", json={"path": str(hard)})
+            self.assertEqual(r_read.status_code, 403)
+            self.assertEqual(r_read.json()["error"], "safety_denied")
+
+            r_open = self.client.post("/api/plugins/imark/app/open", json={"path": str(hard)})
+            self.assertEqual(r_open.status_code, 403)
+            self.assertEqual(r_open.json()["error"], "safety_denied")
+
+            st = os.stat(hard)
+            stamp = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+            r_ins = self.client.post(
+                "/api/plugins/imark/comment/insert",
+                json={"path": str(hard), "body": "note", "stamp": stamp},
+            )
+            self.assertEqual(r_ins.status_code, 403)
+            self.assertEqual(r_ins.json()["error"], "safety_denied")
+
+            r_save = self.client.post(
+                "/api/plugins/imark/doc/save",
+                json={"path": str(hard), "text": "# Overwritten\n", "stamp": stamp},
+            )
+            self.assertEqual(r_save.status_code, 403)
+            self.assertEqual(r_save.json()["error"], "safety_denied")
+            mock_run.assert_not_called()
+
+        fifo_md = self.tmp / "x.md"
+        os.mkfifo(fifo_md)
+        with patch.object(self.api_mod._tools_mod.subprocess, "run") as mock_run:
+            r_fifo_read = self._post_bounded("/doc/read", {"path": str(fifo_md)}, fifo_md)
+            self.assertIn(r_fifo_read.status_code, (400, 403))
+            self.assertIn(r_fifo_read.json()["error"], ("unreadable_file", "safety_denied"))
+
+            r_fifo_open = self._post_bounded("/app/open", {"path": str(fifo_md)}, fifo_md)
+            self.assertIn(r_fifo_open.status_code, (400, 403))
+            self.assertIn(r_fifo_open.json()["error"], ("unreadable_file", "safety_denied"))
+
+            fst = os.stat(fifo_md)
+            fstamp = {"size": fst.st_size, "mtime_ns": fst.st_mtime_ns}
+            r_fifo_save = self._post_bounded(
+                "/doc/save",
+                {"path": str(fifo_md), "text": "# x\n", "stamp": fstamp},
+                fifo_md,
+            )
+            self.assertIn(r_fifo_save.status_code, (400, 403))
+            self.assertIn(r_fifo_save.json()["error"], ("unreadable_file", "safety_denied"))
+            mock_run.assert_not_called()
+
+    def test_undo_rejects_stale_client_stamp_when_file_unchanged(self) -> None:
+        doc = self._write_doc("undo_stale_client.md", "# Undo Stale\n\nInitial.\n")
+        stamp0 = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)}).json()["stamp"]
+
+        r_save = self.client.post(
+            "/api/plugins/imark/doc/save",
+            json={"path": str(doc), "text": "# Undo Stale\n\nEdited.\n", "stamp": stamp0},
+        )
+        self.assertEqual(r_save.status_code, 200)
+
+        # File is unchanged since the last write, but client sends stale stamp0.
+        r_undo = self.client.post(
+            "/api/plugins/imark/doc/undo",
+            json={"path": str(doc), "stamp": stamp0},
+        )
+        self.assertEqual(r_undo.status_code, 409)
+        self.assertEqual(r_undo.json()["error"], "file_changed")
+        self.assertEqual(doc.read_text(encoding="utf-8"), "# Undo Stale\n\nEdited.\n")
+
+    def test_concurrent_case_alias_mutations_do_not_lose_updates(self) -> None:
+        doc = self._write_doc("alias.md", "# Alias Race\n\nAlpha beta.\n")
+        alias = self.tmp / "ALIAS.MD"
+        if not alias.exists():
+            self.skipTest("filesystem is case-sensitive")
+
+        ins_200s = 0
+        for trial in range(40):
+            stamp = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)}).json()["stamp"]
+            barrier = threading.Barrier(2)
+            statuses: list[int] = []
+            lock = threading.Lock()
+
+            def _run_insert(target: Path, idx: int) -> None:
+                barrier.wait(timeout=5.0)
+                res = self.client.post(
+                    "/api/plugins/imark/comment/insert",
+                    json={
+                        "path": str(target),
+                        "quote": "Alpha",
+                        "body": f"alias-{trial}-{idx}",
+                        "afterLine": 2,
+                        "stamp": stamp,
+                    },
+                )
+                with lock:
+                    statuses.append(res.status_code)
+
+            t1 = threading.Thread(target=_run_insert, args=(doc, 0))
+            t2 = threading.Thread(target=_run_insert, args=(alias, 1))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+            self.assertEqual(sorted(statuses), [200, 409], f"case-alias trial {trial}: {statuses}")
+            ins_200s += 1
+
+        notes = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)}).json()["notes"]
+        self.assertEqual(len(notes), ins_200s)
+
+    def test_concurrent_unicode_normalization_alias_mutations_do_not_lose_updates(self) -> None:
+        nfc_name = unicodedata.normalize("NFC", "café.md")
+        nfd_name = unicodedata.normalize("NFD", "café.md")
+        doc = self._write_doc(nfc_name, "# NFD Alias Race\n\nAlpha beta.\n")
+        alias = self.tmp / nfd_name
+        try:
+            same = os.path.samefile(doc, alias)
+        except OSError:
+            same = False
+        if not same:
+            self.skipTest("filesystem does not alias NFC and NFD filenames")
+
+        ins_200s = 0
+        for trial in range(40):
+            stamp = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)}).json()["stamp"]
+            barrier = threading.Barrier(2)
+            statuses: list[int] = []
+            lock = threading.Lock()
+
+            def _run_insert(target: Path, idx: int) -> None:
+                barrier.wait(timeout=5.0)
+                res = self.client.post(
+                    "/api/plugins/imark/comment/insert",
+                    json={
+                        "path": str(target),
+                        "quote": "Alpha",
+                        "body": f"nfd-alias-{trial}-{idx}",
+                        "afterLine": 2,
+                        "stamp": stamp,
+                    },
+                )
+                with lock:
+                    statuses.append(res.status_code)
+
+            t1 = threading.Thread(target=_run_insert, args=(doc, 0))
+            t2 = threading.Thread(target=_run_insert, args=(alias, 1))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+            self.assertEqual(sorted(statuses), [200, 409], f"nfd-alias trial {trial}: {statuses}")
+            ins_200s += 1
+
+        notes = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)}).json()["notes"]
+        self.assertEqual(len(notes), ins_200s)

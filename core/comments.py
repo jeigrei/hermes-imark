@@ -28,6 +28,7 @@ from .safety import (
     resolve_guarded_path,
     verify_stamp,
     write_guarded_atomic,
+    document_lock,
 )
 
 # ECMAScript WhiteSpace + LineTerminator (matches JS RegExp `\s` exactly).
@@ -628,33 +629,34 @@ def insert_note(
 ) -> dict[str, Any]:
     """Insert an ``<!-- imark ... -->`` note at 0-based ``after_line`` (or ``topOfBody`` for ``scope='file'``)."""
     canonical = resolve_guarded_path(path, write=True)
-    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+    with document_lock(canonical):
+        _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
 
-    lines = text.split("\n")
-    at = _top_of_body(lines) if scope == "file" else min(max(after_line, 0), len(lines))
+        lines = text.split("\n")
+        at = _top_of_body(lines) if scope == "file" else min(max(after_line, 0), len(lines))
 
-    formatted = format_note(
-        quote=quote,
-        body=body,
-        color=color,
-        author=author,
-        date=date,
-        occurrence=occurrence,
-        scope=scope,
-    )
-    block = [formatted]
-    if at > 0 and not _is_blank(lines[at - 1]):
-        block.insert(0, "")
-    if at < len(lines) and not _is_blank(lines[at]):
-        block.append("")
+        formatted = format_note(
+            quote=quote,
+            body=body,
+            color=color,
+            author=author,
+            date=date,
+            occurrence=occurrence,
+            scope=scope,
+        )
+        block = [formatted]
+        if at > 0 and not _is_blank(lines[at - 1]):
+            block.insert(0, "")
+        if at < len(lines) and not _is_blank(lines[at]):
+            block.append("")
 
-    index = _count_notes(lines, at)
-    lines[at:at] = block
-    new_text = "\n".join(lines)
+        index = _count_notes(lines, at)
+        lines[at:at] = block
+        new_text = "\n".join(lines)
 
-    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
-    _push_undo(canonical, text, has_bom, new_stamp)
-    return {"stamp": new_stamp, "index": index}
+        new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+        _push_undo(canonical, text, has_bom, new_stamp)
+        return {"stamp": new_stamp, "index": index}
 
 
 def update_note(
@@ -668,24 +670,25 @@ def update_note(
 ) -> dict[str, Any]:
     """Update a note's body and ``color=`` over 0-based inclusive range ``start..end``."""
     canonical = resolve_guarded_path(path, write=True)
-    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+    with document_lock(canonical):
+        _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
 
-    lines = text.split("\n")
-    bounds = _clamp_note_range(start, end, lines)
-    if bounds is None:
-        return {"stamp": stamp, "updated": False}
+        lines = text.split("\n")
+        bounds = _clamp_note_range(start, end, lines)
+        if bounds is None:
+            return {"stamp": stamp, "updated": False}
 
-    lower, upper = bounds
-    lines[lower : upper + 1] = [
-        _recolour_line(lines[lower], color),
-        _neutralize_body(body),
-        "-->",
-    ]
-    new_text = "\n".join(lines)
+        lower, upper = bounds
+        lines[lower : upper + 1] = [
+            _recolour_line(lines[lower], color),
+            _neutralize_body(body),
+            "-->",
+        ]
+        new_text = "\n".join(lines)
 
-    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
-    _push_undo(canonical, text, has_bom, new_stamp)
-    return {"stamp": new_stamp, "updated": True}
+        new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+        _push_undo(canonical, text, has_bom, new_stamp)
+        return {"stamp": new_stamp, "updated": True}
 
 
 def remove_note(
@@ -697,24 +700,25 @@ def remove_note(
 ) -> dict[str, Any]:
     """Remove a note over 0-based inclusive range ``start..end`` plus one adjacent blank line."""
     canonical = resolve_guarded_path(path, write=True)
-    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+    with document_lock(canonical):
+        _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
 
-    lines = text.split("\n")
-    bounds = _clamp_note_range(start, end, lines)
-    if bounds is None:
-        return {"stamp": stamp, "removed": False}
+        lines = text.split("\n")
+        bounds = _clamp_note_range(start, end, lines)
+        if bounds is None:
+            return {"stamp": stamp, "removed": False}
 
-    cut_start, cut_end = bounds
-    if cut_end + 1 < len(lines) and _is_blank(lines[cut_end + 1]):
-        cut_end += 1
-    elif cut_start > 0 and _is_blank(lines[cut_start - 1]):
-        cut_start -= 1
-    del lines[cut_start : cut_end + 1]
-    new_text = "\n".join(lines)
+        cut_start, cut_end = bounds
+        if cut_end + 1 < len(lines) and _is_blank(lines[cut_end + 1]):
+            cut_end += 1
+        elif cut_start > 0 and _is_blank(lines[cut_start - 1]):
+            cut_start -= 1
+        del lines[cut_start : cut_end + 1]
+        new_text = "\n".join(lines)
 
-    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
-    _push_undo(canonical, text, has_bom, new_stamp)
-    return {"stamp": new_stamp, "removed": True}
+        new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+        _push_undo(canonical, text, has_bom, new_stamp)
+        return {"stamp": new_stamp, "removed": True}
 
 
 def resolve_notes(
@@ -727,44 +731,45 @@ def resolve_notes(
 ) -> dict[str, Any]:
     """Stamp ``resolved="<YYYY-MM-DD>"`` on matching opening ``<!-- imark`` lines (0-based ``lines``)."""
     canonical = resolve_guarded_path(path, write=True)
-    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+    with document_lock(canonical):
+        _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
 
-    if date is None:
-        resolved_val = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    elif isinstance(date, datetime):
-        dt = date.replace(tzinfo=timezone.utc) if date.tzinfo is None else date.astimezone(timezone.utc)
-        resolved_val = dt.strftime("%Y-%m-%d")
-    else:
-        resolved_val = _escape_attribute(str(date))
+        if date is None:
+            resolved_val = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        elif isinstance(date, datetime):
+            dt = date.replace(tzinfo=timezone.utc) if date.tzinfo is None else date.astimezone(timezone.utc)
+            resolved_val = dt.strftime("%Y-%m-%d")
+        else:
+            resolved_val = _escape_attribute(str(date))
 
-    doc_lines = text.split("\n")
-    fenced = _fenced_lines(doc_lines)
-    target_lines = set(lines) if lines is not None else set()
-    target_quotes = set(quotes) if quotes is not None else set()
+        doc_lines = text.split("\n")
+        fenced = _fenced_lines(doc_lines)
+        target_lines = set(lines) if lines is not None else set()
+        target_quotes = set(quotes) if quotes is not None else set()
 
-    resolved_indices: list[int] = []
-    for idx, line in enumerate(doc_lines):
-        if idx in fenced or not OPEN_LINE.search(line):
-            continue
-        attrs = _attributes(line)
-        line_match = idx in target_lines
-        quote_match = bool(target_quotes) and ("quote" in attrs) and (attrs["quote"] in target_quotes)
-        if not (line_match or quote_match):
-            continue
-        doc_lines[idx] = _stamp_resolved_line(line, resolved_val)
-        resolved_indices.append(idx)
+        resolved_indices: list[int] = []
+        for idx, line in enumerate(doc_lines):
+            if idx in fenced or not OPEN_LINE.search(line):
+                continue
+            attrs = _attributes(line)
+            line_match = idx in target_lines
+            quote_match = bool(target_quotes) and ("quote" in attrs) and (attrs["quote"] in target_quotes)
+            if not (line_match or quote_match):
+                continue
+            doc_lines[idx] = _stamp_resolved_line(line, resolved_val)
+            resolved_indices.append(idx)
 
-    if not resolved_indices:
-        return {"stamp": stamp, "resolved_count": 0, "resolved_lines": []}
+        if not resolved_indices:
+            return {"stamp": stamp, "resolved_count": 0, "resolved_lines": []}
 
-    new_text = "\n".join(doc_lines)
-    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
-    _push_undo(canonical, text, has_bom, new_stamp)
-    return {
-        "stamp": new_stamp,
-        "resolved_count": len(resolved_indices),
-        "resolved_lines": resolved_indices,
-    }
+        new_text = "\n".join(doc_lines)
+        new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+        _push_undo(canonical, text, has_bom, new_stamp)
+        return {
+            "stamp": new_stamp,
+            "resolved_count": len(resolved_indices),
+            "resolved_lines": resolved_indices,
+        }
 
 
 def set_task(
@@ -776,28 +781,29 @@ def set_task(
 ) -> dict[str, Any]:
     """Toggle a Markdown task checkbox on 0-based ``line`` outside code fences."""
     canonical = resolve_guarded_path(path, write=True)
-    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+    with document_lock(canonical):
+        _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
 
-    lines = text.split("\n")
-    if line < 0 or line >= len(lines) or line in _fenced_lines(lines):
-        raise NotATaskError(f"Line {line} is out of range or inside a code fence.")
+        lines = text.split("\n")
+        if line < 0 or line >= len(lines) or line in _fenced_lines(lines):
+            raise NotATaskError(f"Line {line} is out of range or inside a code fence.")
 
-    match = TASK_BOX_RE.match(lines[line])
-    if match is None:
-        raise NotATaskError(f"Line {line} is not a Markdown task item.")
+        match = TASK_BOX_RE.match(lines[line])
+        if match is None:
+            raise NotATaskError(f"Line {line} is not a Markdown task item.")
 
-    is_checked = match.group(1) != " "
-    target_checked = bool(checked)
-    if is_checked == target_checked:
-        raise NotATaskError(f"Task at line {line} is already {'checked' if target_checked else 'unchecked'}.")
+        is_checked = match.group(1) != " "
+        target_checked = bool(checked)
+        if is_checked == target_checked:
+            raise NotATaskError(f"Task at line {line} is already {'checked' if target_checked else 'unchecked'}.")
 
-    start_col, end_col = match.span(1)
-    lines[line] = lines[line][:start_col] + ("x" if target_checked else " ") + lines[line][end_col:]
-    new_text = "\n".join(lines)
+        start_col, end_col = match.span(1)
+        lines[line] = lines[line][:start_col] + ("x" if target_checked else " ") + lines[line][end_col:]
+        new_text = "\n".join(lines)
 
-    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
-    _push_undo(canonical, text, has_bom, new_stamp)
-    return {"stamp": new_stamp, "line": line, "checked": target_checked}
+        new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+        _push_undo(canonical, text, has_bom, new_stamp)
+        return {"stamp": new_stamp, "line": line, "checked": target_checked}
 
 
 def save_document(
@@ -809,20 +815,21 @@ def save_document(
     """Atomically save full document ``text`` with optional ``expected`` stamp check."""
     canonical = resolve_guarded_path(path, write=True)
     expected_stamp = coerce_stamp(expected)
-    verify_stamp(canonical, expected_stamp)
+    with document_lock(canonical):
+        verify_stamp(canonical, expected_stamp)
 
-    pre_text: str | None = None
-    pre_has_bom = False
-    if canonical.exists():
-        _, pre_text, pre_has_bom, pre_stamp = read_guarded_text(canonical, expected=expected_stamp)
-        if expected_stamp is None:
-            expected_stamp = pre_stamp
+        pre_text: str | None = None
+        pre_has_bom = False
+        if canonical.exists():
+            _, pre_text, pre_has_bom, pre_stamp = read_guarded_text(canonical, expected=expected_stamp)
+            if expected_stamp is None:
+                expected_stamp = pre_stamp
 
-    has_bom = False if text.startswith("\ufeff") else pre_has_bom
-    new_stamp = write_guarded_atomic(canonical, text, has_bom=has_bom, expected=expected_stamp)
-    if pre_text is not None:
-        _push_undo(canonical, pre_text, pre_has_bom, new_stamp)
-    return {"stamp": new_stamp}
+        has_bom = False if text.startswith("\ufeff") else pre_has_bom
+        new_stamp = write_guarded_atomic(canonical, text, has_bom=has_bom, expected=expected_stamp)
+        if pre_text is not None:
+            _push_undo(canonical, pre_text, pre_has_bom, new_stamp)
+        return {"stamp": new_stamp}
 
 
 def undo(
@@ -833,26 +840,26 @@ def undo(
     """Restore the most recent snapshot for ``path`` (10-deep per canonical file, stamp-checked)."""
     canonical = resolve_guarded_path(path, write=True)
     expected_stamp = coerce_stamp(expected)
+    with document_lock(canonical):
+        stack = _UNDO_STACKS.get(str(canonical))
+        if not stack:
+            verify_stamp(canonical, expected_stamp)
+            raise UndoEmptyError(f"No undo snapshots available for '{canonical}'.")
 
-    stack = _UNDO_STACKS.get(str(canonical))
-    if not stack:
-        verify_stamp(canonical, expected_stamp)
-        raise UndoEmptyError(f"No undo snapshots available for '{canonical}'.")
-
-    prev_text, prev_has_bom, recorded_stamp = stack[-1]
-    effective_expected = expected_stamp if expected_stamp is not None else recorded_stamp
-    verify_stamp(canonical, effective_expected)
-    new_stamp = write_guarded_atomic(
-        canonical,
-        prev_text,
-        has_bom=prev_has_bom,
-        expected=effective_expected,
-    )
-    stack.pop()
-    if stack:
-        # Restamp the new top entry to the post-restore stamp so subsequent
-        # undo() calls with expected=None do not treat our own restore as an
-        # external modification.
-        below_text, below_has_bom, _ = stack[-1]
-        stack[-1] = (below_text, below_has_bom, new_stamp)
-    return {"stamp": new_stamp, "restored": True}
+        prev_text, prev_has_bom, recorded_stamp = stack[-1]
+        effective_expected = expected_stamp if expected_stamp is not None else recorded_stamp
+        verify_stamp(canonical, effective_expected)
+        new_stamp = write_guarded_atomic(
+            canonical,
+            prev_text,
+            has_bom=prev_has_bom,
+            expected=effective_expected,
+        )
+        stack.pop()
+        if stack:
+            # Restamp the new top entry to the post-restore stamp so subsequent
+            # undo() calls with expected=None do not treat our own restore as an
+            # external modification.
+            below_text, below_has_bom, _ = stack[-1]
+            stack[-1] = (below_text, below_has_bom, new_stamp)
+        return {"stamp": new_stamp, "restored": True}

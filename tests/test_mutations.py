@@ -8,7 +8,9 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 import types
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +32,7 @@ from core.safety import (
     FileChangedError,
     SafetyError,
     Stamp,
+    UnreadableError,
     read_guarded_text,
     write_guarded_atomic,
 )
@@ -828,6 +831,118 @@ class SafetyAndConcurrencyTests(MutationTestBase):
         self.assertEqual(target.read_bytes(), b"other writer\n")
         leftovers = [p for p in self.tmp.iterdir() if ".imark-" in p.name]
         self.assertEqual(leftovers, [])
+
+    def test_read_guarded_text_rejects_hardlink_and_fifo_without_hanging(self) -> None:
+        guarded = self._write_bytes(".ssh/secret.md", b"# Secret\n")
+        hard = self.tmp / "hard_secret.md"
+        os.link(guarded, hard)
+
+        with self.assertRaises(SafetyError):
+            read_guarded_text(hard)
+        with self.assertRaises(SafetyError):
+            insert_note(hard, body="nope")
+        with self.assertRaises(SafetyError):
+            save_document(hard, text="# overwrite\n")
+
+        fifo_md = self.tmp / "x.md"
+        os.mkfifo(fifo_md)
+        exc_box: list[BaseException] = []
+
+        def _read_fifo() -> None:
+            try:
+                read_guarded_text(fifo_md)
+            except BaseException as exc:  # pragma: no cover
+                exc_box.append(exc)
+
+        t = threading.Thread(target=_read_fifo, daemon=True)
+        t.start()
+        t.join(timeout=5.0)
+        if t.is_alive():
+            try:
+                fd = os.open(fifo_md, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
+            t.join(timeout=2.0)
+            self.fail("read_guarded_text hung on FIFO x.md")
+        self.assertEqual(len(exc_box), 1)
+        self.assertIsInstance(exc_box[0], UnreadableError)
+
+    def test_core_concurrent_case_alias_mutations_do_not_lose_updates(self) -> None:
+        doc = self._write_bytes("core_alias.md", b"# Core Alias\n\nAlpha.\n")
+        alias = self.tmp / "CORE_ALIAS.MD"
+        if not alias.exists():
+            self.skipTest("filesystem is case-sensitive")
+
+        successes = 0
+        for trial in range(30):
+            _, _, _, stamp = read_guarded_text(doc)
+            barrier = threading.Barrier(2)
+            results: list[str] = []
+            lock = threading.Lock()
+
+            def _worker(target_path: Path, idx: int) -> None:
+                barrier.wait(timeout=5.0)
+                try:
+                    insert_note(target_path, quote="Alpha.", body=f"core-{trial}-{idx}", after_line=2, expected=stamp)
+                    outcome = "ok"
+                except FileChangedError:
+                    outcome = "conflict"
+                with lock:
+                    results.append(outcome)
+
+            t1 = threading.Thread(target=_worker, args=(doc, 0))
+            t2 = threading.Thread(target=_worker, args=(alias, 1))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+            self.assertEqual(sorted(results), ["conflict", "ok"], f"trial {trial}: {results}")
+            successes += 1
+
+        notes = parse_notes(doc.read_text(encoding="utf-8"))
+        self.assertEqual(len(notes), successes)
+
+    def test_core_concurrent_unicode_normalization_alias_mutations_do_not_lose_updates(self) -> None:
+        nfc_name = unicodedata.normalize("NFC", "café.md")
+        nfd_name = unicodedata.normalize("NFD", "café.md")
+        doc = self._write_bytes(nfc_name, b"# Core NFD Alias\n\nAlpha.\n")
+        alias = self.tmp / nfd_name
+        try:
+            same = os.path.samefile(doc, alias)
+        except OSError:
+            same = False
+        if not same:
+            self.skipTest("filesystem does not alias NFC and NFD filenames")
+
+        successes = 0
+        for trial in range(40):
+            _, _, _, stamp = read_guarded_text(doc)
+            barrier = threading.Barrier(2)
+            results: list[str] = []
+            lock = threading.Lock()
+
+            def _worker(target_path: Path, idx: int) -> None:
+                barrier.wait(timeout=5.0)
+                try:
+                    insert_note(target_path, quote="Alpha.", body=f"nfd-core-{trial}-{idx}", after_line=2, expected=stamp)
+                    outcome = "ok"
+                except FileChangedError:
+                    outcome = "conflict"
+                with lock:
+                    results.append(outcome)
+
+            t1 = threading.Thread(target=_worker, args=(doc, 0))
+            t2 = threading.Thread(target=_worker, args=(alias, 1))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+            self.assertEqual(sorted(results), ["conflict", "ok"], f"trial {trial}: {results}")
+            successes += 1
+
+        notes = parse_notes(doc.read_text(encoding="utf-8"))
+        self.assertEqual(len(notes), successes)
 
 
 if __name__ == "__main__":

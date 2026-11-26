@@ -231,18 +231,8 @@ def _stamp_arg(stamp: StampPayload) -> dict[str, int]:
     return {"size": stamp.size, "mtime_ns": stamp.mtime_ns}
 
 
-_DOC_LOCKS_GUARD = threading.Lock()
-_DOC_LOCKS: dict[str, threading.Lock] = {}
-
-
-def _get_doc_lock(canonical: Path) -> threading.Lock:
-    key = str(canonical)
-    with _DOC_LOCKS_GUARD:
-        lock = _DOC_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _DOC_LOCKS[key] = lock
-        return lock
+def _get_doc_lock(canonical: Path) -> threading.RLock:
+    return _safety_mod.document_lock(canonical)
 
 
 def _resolve_writable_canonical(raw_path: str) -> Path:

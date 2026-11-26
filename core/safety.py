@@ -25,7 +25,9 @@ from pathlib import Path
 import secrets
 import stat
 import sys
+import threading
 from typing import Any, Callable, Union, cast
+import unicodedata
 
 
 ALLOWED_EXTENSIONS = frozenset({".md", ".markdown"})
@@ -156,6 +158,37 @@ def resolve_guarded_path(path: str | os.PathLike[str], *, write: bool = False) -
     return Path(real_path)
 
 
+_DOC_LOCKS_GUARD = threading.Lock()
+_DOC_LOCKS: dict[tuple[int, int, str] | str, threading.RLock] = {}
+
+
+def _doc_lock_key(canonical: Path) -> tuple[int, int, str] | str:
+    try:
+        parent_st = os.stat(canonical.parent)
+        norm_name = unicodedata.normalize(
+            "NFD",
+            unicodedata.normalize("NFD", os.path.normcase(canonical.name)).casefold(),
+        )
+        return (parent_st.st_dev, parent_st.st_ino, norm_name)
+    except OSError:
+        return unicodedata.normalize(
+            "NFD",
+            unicodedata.normalize("NFD", os.path.normcase(os.fspath(canonical))).casefold(),
+        )
+
+
+def document_lock(canonical: str | os.PathLike[str]) -> threading.RLock:
+    """Return the per-document reentrant lock keyed by parent inode + casefolded name."""
+    canon_path = Path(os.path.realpath(os.fspath(canonical)))
+    key = _doc_lock_key(canon_path)
+    with _DOC_LOCKS_GUARD:
+        lock = _DOC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DOC_LOCKS[key] = lock
+        return lock
+
+
 def verify_stamp(canonical: Path, expected: Stamp | None) -> Stamp | None:
     """Verify ``canonical`` matches ``expected``.
 
@@ -182,14 +215,37 @@ def read_guarded_text(
     expected_stamp = coerce_stamp(expected)
     verify_stamp(canonical, expected_stamp)
 
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    fd = -1
     try:
-        with open(canonical, "rb") as fh:
+        fd = os.open(canonical, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnreadableError(f"Unable to read '{canonical}': target is not a regular file.")
+        if st.st_nlink != 1:
+            raise SafetyError(
+                f"Refusing to read '{canonical}': hardlinked file (st_nlink={st.st_nlink}) is not allowed."
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             data = fh.read()
-            st = os.fstat(fh.fileno())
+    except (UnreadableError, SafetyError):
+        raise
     except OSError as exc:
         if expected_stamp is not None and not canonical.exists():
             raise FileChangedError("fileChanged: target file vanished.") from exc
         raise UnreadableError(f"Unable to read '{canonical}': {exc}") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     stamp = Stamp(size=st.st_size, mtime_ns=st.st_mtime_ns)
     if expected_stamp is not None and stamp != expected_stamp:
