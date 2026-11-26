@@ -7,12 +7,28 @@ Mirrors upstream migsilva89/imark (v0.8.0, commit 09342d5b2ef9f7dee95771f9ebec5e
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timezone
 import math
+import os
 import re
 import time
 from typing import Any
 import unicodedata
+
+from core.safety import (
+    FileChangedError,
+    ImarkError,
+    SafetyError,
+    Stamp,
+    StampLike,
+    UnreadableError,
+    coerce_stamp,
+    read_guarded_text,
+    resolve_guarded_path,
+    verify_stamp,
+    write_guarded_atomic,
+)
 
 # ECMAScript WhiteSpace + LineTerminator (matches JS RegExp `\s` exactly).
 _JS_WS = (
@@ -449,3 +465,394 @@ def format_note(
         attributes.append(f'resolved="{_escape_attribute(resolved)}"')
 
     return f"<!-- imark {' '.join(attributes)}\n{_neutralize_body(body)}\n-->"
+
+
+# ---------------------------------------------------------------------------
+# Guarded atomic document mutations (0-based line indexes matching Comments.swift)
+# ---------------------------------------------------------------------------
+
+TASK_BOX_RE = re.compile(
+    r"^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)?\[([ xX])\] "
+)
+_COLOR_ATTR_RE = re.compile(r'\s*color="[^"]*"')
+_RESOLVED_ATTR_RE = re.compile(r'(?<=\s)resolved="[^"]*"')
+_TRAILING_CLOSE_RE = re.compile(r"\s*-->\s*$")
+
+_UNDO_MAX_DEPTH = 10
+_UNDO_STACKS: dict[str, deque[tuple[str, bool, Stamp]]] = {}
+
+
+class NotATaskError(ImarkError):
+    """Raised when ``set_task`` targets a non-task line, fenced line, or matching state."""
+
+
+class UndoEmptyError(ImarkError):
+    """Raised when ``undo`` is called with no recorded snapshots for the file."""
+
+
+def _push_undo(canonical: os.PathLike[str] | str, text: str, has_bom: bool, post_stamp: Stamp) -> None:
+    key = os.fspath(canonical)
+    stack = _UNDO_STACKS.get(key)
+    if stack is None:
+        stack = deque(maxlen=_UNDO_MAX_DEPTH)
+        _UNDO_STACKS[key] = stack
+    stack.append((text, has_bom, post_stamp))
+
+
+def _is_swift_horizontal_ws(ch: str) -> bool:
+    """Match Swift ``CharacterSet.whitespaces``: ``\\t`` or Unicode category ``Zs``."""
+    return ch == "\t" or unicodedata.category(ch) == "Zs"
+
+
+def _swift_trim_ws(text: str) -> str:
+    start = 0
+    end = len(text)
+    while start < end and _is_swift_horizontal_ws(text[start]):
+        start += 1
+    while end > start and _is_swift_horizontal_ws(text[end - 1]):
+        end -= 1
+    return text[start:end]
+
+
+def _strip_trailing_cr(line: str) -> str:
+    # Deliberate CRLF deviation from Swift: strip a single trailing '\r' before
+    # .whitespaces trimming so CRLF blank lines and CRLF '---' frontmatter
+    # delimiters are recognized (Swift misplaces file notes above '---\r').
+    return line[:-1] if line.endswith("\r") else line
+
+
+def _is_blank(line: str) -> bool:
+    return _swift_trim_ws(_strip_trailing_cr(line)) == ""
+
+
+def _is_note_line(line: str) -> bool:
+    return "<!--" in line and OPEN_LINE.search(line) is not None
+
+
+def _count_notes(lines: list[str], above: int) -> int:
+    fenced = _fenced_lines(lines)
+    limit = min(max(above, 0), len(lines))
+    return sum(1 for i in range(limit) if i not in fenced and _is_note_line(lines[i]))
+
+
+def _top_of_body(lines: list[str]) -> int:
+    """Return 0-based line index after closed ``---`` frontmatter, else ``0``."""
+    if not lines or _swift_trim_ws(_strip_trailing_cr(lines[0])) != "---":
+        return 0
+    for idx in range(1, len(lines)):
+        if _swift_trim_ws(_strip_trailing_cr(lines[idx])) == "---":
+            return idx + 1
+    return 0
+
+
+def note_span(source: str, line: int) -> tuple[int, int]:
+    """Convert a 1-based parser ``line`` into a 0-based inclusive ``(start, end)`` range.
+
+    Deliberately differs from ``parse_notes``'s closing rule (which looks for a
+    standalone ``-->`` line): mirrors the app/renderer ``notesIn`` rule by
+    stopping at the first line ``j >= start`` containing ``-->`` (including the
+    opening line itself for one-line ``<!-- imark ... -->`` notes). That narrower
+    span ensures ``update_note``/``remove_note`` can never swallow neighbouring
+    lines or subsequent notes. Raises ``ValueError`` if the note is unterminated.
+    """
+    lines = source.split("\n")
+    start = line - 1
+    if start < 0 or start >= len(lines):
+        raise ValueError(f"1-based line {line} is out of range for document with {len(lines)} lines.")
+    fenced = _fenced_lines(lines)
+    if start in fenced or not OPEN_LINE.search(lines[start]):
+        raise ValueError(f"1-based line {line} is not an unfenced imark note opening line.")
+    for j in range(start, len(lines)):
+        if "-->" in lines[j]:
+            return start, j
+    raise ValueError(f"1-based line {line} is an unterminated imark note (no '-->' found).")
+
+
+def _clamp_note_range(start: int, end: int, lines: list[str]) -> tuple[int, int] | None:
+    if not lines:
+        return None
+    lower = max(0, start)
+    upper = min(len(lines) - 1, end)
+    if lower > upper:
+        return None
+    first = lines[lower]
+    if not (first.startswith("<!--") or "<!-- imark" in first):
+        return None
+    return lower, upper
+
+
+def _recolour_line(line: str, color: str) -> str:
+    # Deliberate deviation from Swift: strip a trailing '-->' on one-line notes
+    # before recolouring so update_note emits a well-formed three-line note
+    # instead of leaving the updated body visible with a stray '-->'.
+    eol = "\r" if line.endswith("\r") else ""
+    core = line[:-1] if eol else line
+    core = _TRAILING_CLOSE_RE.sub("", core)
+    out = _COLOR_ATTR_RE.sub("", core)
+    if color in NONSTANDARD_COLORS:
+        out += f' color="{color}"'
+    return out + eol
+
+
+def _stamp_resolved_line(line: str, resolved_value: str) -> str:
+    # Deliberate deviation from Swift: on one-line notes, insert resolved="..."
+    # before the trailing '-->' rather than appending after it as visible text.
+    eol = "\r" if line.endswith("\r") else ""
+    core = line[:-1] if eol else line
+    close_match = _TRAILING_CLOSE_RE.search(core)
+    if close_match is not None:
+        head = core[: close_match.start()]
+        tail = close_match.group(0)
+    else:
+        head = core
+        tail = ""
+    if _RESOLVED_ATTR_RE.search(head):
+        updated_head = _RESOLVED_ATTR_RE.sub(lambda _m: f'resolved="{resolved_value}"', head, count=1)
+    else:
+        updated_head = f'{head} resolved="{resolved_value}"'
+    return updated_head + tail + eol
+
+
+def insert_note(
+    path: str | os.PathLike[str],
+    *,
+    quote: str = "",
+    body: str = "",
+    color: str = "standard",
+    after_line: int = 0,
+    occurrence: int = 1,
+    author: str = "",
+    date: datetime | str | None = None,
+    scope: str = "block",
+    expected: StampLike = None,
+) -> dict[str, Any]:
+    """Insert an ``<!-- imark ... -->`` note at 0-based ``after_line`` (or ``topOfBody`` for ``scope='file'``)."""
+    canonical = resolve_guarded_path(path, write=True)
+    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+
+    lines = text.split("\n")
+    at = _top_of_body(lines) if scope == "file" else min(max(after_line, 0), len(lines))
+
+    formatted = format_note(
+        quote=quote,
+        body=body,
+        color=color,
+        author=author,
+        date=date,
+        occurrence=occurrence,
+        scope=scope,
+    )
+    block = [formatted]
+    if at > 0 and not _is_blank(lines[at - 1]):
+        block.insert(0, "")
+    if at < len(lines) and not _is_blank(lines[at]):
+        block.append("")
+
+    index = _count_notes(lines, at)
+    lines[at:at] = block
+    new_text = "\n".join(lines)
+
+    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+    _push_undo(canonical, text, has_bom, new_stamp)
+    return {"stamp": new_stamp, "index": index}
+
+
+def update_note(
+    path: str | os.PathLike[str],
+    *,
+    start: int,
+    end: int,
+    body: str,
+    color: str = "standard",
+    expected: StampLike = None,
+) -> dict[str, Any]:
+    """Update a note's body and ``color=`` over 0-based inclusive range ``start..end``."""
+    canonical = resolve_guarded_path(path, write=True)
+    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+
+    lines = text.split("\n")
+    bounds = _clamp_note_range(start, end, lines)
+    if bounds is None:
+        return {"stamp": stamp, "updated": False}
+
+    lower, upper = bounds
+    lines[lower : upper + 1] = [
+        _recolour_line(lines[lower], color),
+        _neutralize_body(body),
+        "-->",
+    ]
+    new_text = "\n".join(lines)
+
+    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+    _push_undo(canonical, text, has_bom, new_stamp)
+    return {"stamp": new_stamp, "updated": True}
+
+
+def remove_note(
+    path: str | os.PathLike[str],
+    *,
+    start: int,
+    end: int,
+    expected: StampLike = None,
+) -> dict[str, Any]:
+    """Remove a note over 0-based inclusive range ``start..end`` plus one adjacent blank line."""
+    canonical = resolve_guarded_path(path, write=True)
+    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+
+    lines = text.split("\n")
+    bounds = _clamp_note_range(start, end, lines)
+    if bounds is None:
+        return {"stamp": stamp, "removed": False}
+
+    cut_start, cut_end = bounds
+    if cut_end + 1 < len(lines) and _is_blank(lines[cut_end + 1]):
+        cut_end += 1
+    elif cut_start > 0 and _is_blank(lines[cut_start - 1]):
+        cut_start -= 1
+    del lines[cut_start : cut_end + 1]
+    new_text = "\n".join(lines)
+
+    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+    _push_undo(canonical, text, has_bom, new_stamp)
+    return {"stamp": new_stamp, "removed": True}
+
+
+def resolve_notes(
+    path: str | os.PathLike[str],
+    *,
+    lines: list[int] | set[int] | tuple[int, ...] | None = None,
+    quotes: list[str] | set[str] | tuple[str, ...] | None = None,
+    date: datetime | str | None = None,
+    expected: StampLike = None,
+) -> dict[str, Any]:
+    """Stamp ``resolved="<YYYY-MM-DD>"`` on matching opening ``<!-- imark`` lines (0-based ``lines``)."""
+    canonical = resolve_guarded_path(path, write=True)
+    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+
+    if date is None:
+        resolved_val = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    elif isinstance(date, datetime):
+        dt = date.replace(tzinfo=timezone.utc) if date.tzinfo is None else date.astimezone(timezone.utc)
+        resolved_val = dt.strftime("%Y-%m-%d")
+    else:
+        resolved_val = _escape_attribute(str(date))
+
+    doc_lines = text.split("\n")
+    fenced = _fenced_lines(doc_lines)
+    target_lines = set(lines) if lines is not None else set()
+    target_quotes = set(quotes) if quotes is not None else set()
+
+    resolved_indices: list[int] = []
+    for idx, line in enumerate(doc_lines):
+        if idx in fenced or not OPEN_LINE.search(line):
+            continue
+        attrs = _attributes(line)
+        line_match = idx in target_lines
+        quote_match = bool(target_quotes) and ("quote" in attrs) and (attrs["quote"] in target_quotes)
+        if not (line_match or quote_match):
+            continue
+        doc_lines[idx] = _stamp_resolved_line(line, resolved_val)
+        resolved_indices.append(idx)
+
+    if not resolved_indices:
+        return {"stamp": stamp, "resolved_count": 0, "resolved_lines": []}
+
+    new_text = "\n".join(doc_lines)
+    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+    _push_undo(canonical, text, has_bom, new_stamp)
+    return {
+        "stamp": new_stamp,
+        "resolved_count": len(resolved_indices),
+        "resolved_lines": resolved_indices,
+    }
+
+
+def set_task(
+    path: str | os.PathLike[str],
+    *,
+    line: int,
+    checked: bool,
+    expected: StampLike = None,
+) -> dict[str, Any]:
+    """Toggle a Markdown task checkbox on 0-based ``line`` outside code fences."""
+    canonical = resolve_guarded_path(path, write=True)
+    _, text, has_bom, stamp = read_guarded_text(canonical, expected=expected)
+
+    lines = text.split("\n")
+    if line < 0 or line >= len(lines) or line in _fenced_lines(lines):
+        raise NotATaskError(f"Line {line} is out of range or inside a code fence.")
+
+    match = TASK_BOX_RE.match(lines[line])
+    if match is None:
+        raise NotATaskError(f"Line {line} is not a Markdown task item.")
+
+    is_checked = match.group(1) != " "
+    target_checked = bool(checked)
+    if is_checked == target_checked:
+        raise NotATaskError(f"Task at line {line} is already {'checked' if target_checked else 'unchecked'}.")
+
+    start_col, end_col = match.span(1)
+    lines[line] = lines[line][:start_col] + ("x" if target_checked else " ") + lines[line][end_col:]
+    new_text = "\n".join(lines)
+
+    new_stamp = write_guarded_atomic(canonical, new_text, has_bom=has_bom, expected=stamp)
+    _push_undo(canonical, text, has_bom, new_stamp)
+    return {"stamp": new_stamp, "line": line, "checked": target_checked}
+
+
+def save_document(
+    path: str | os.PathLike[str],
+    *,
+    text: str,
+    expected: StampLike = None,
+) -> dict[str, Any]:
+    """Atomically save full document ``text`` with optional ``expected`` stamp check."""
+    canonical = resolve_guarded_path(path, write=True)
+    expected_stamp = coerce_stamp(expected)
+    verify_stamp(canonical, expected_stamp)
+
+    pre_text: str | None = None
+    pre_has_bom = False
+    if canonical.exists():
+        _, pre_text, pre_has_bom, pre_stamp = read_guarded_text(canonical, expected=expected_stamp)
+        if expected_stamp is None:
+            expected_stamp = pre_stamp
+
+    has_bom = False if text.startswith("\ufeff") else pre_has_bom
+    new_stamp = write_guarded_atomic(canonical, text, has_bom=has_bom, expected=expected_stamp)
+    if pre_text is not None:
+        _push_undo(canonical, pre_text, pre_has_bom, new_stamp)
+    return {"stamp": new_stamp}
+
+
+def undo(
+    path: str | os.PathLike[str],
+    *,
+    expected: StampLike = None,
+) -> dict[str, Any]:
+    """Restore the most recent snapshot for ``path`` (10-deep per canonical file, stamp-checked)."""
+    canonical = resolve_guarded_path(path, write=True)
+    expected_stamp = coerce_stamp(expected)
+
+    stack = _UNDO_STACKS.get(str(canonical))
+    if not stack:
+        verify_stamp(canonical, expected_stamp)
+        raise UndoEmptyError(f"No undo snapshots available for '{canonical}'.")
+
+    prev_text, prev_has_bom, recorded_stamp = stack[-1]
+    effective_expected = expected_stamp if expected_stamp is not None else recorded_stamp
+    verify_stamp(canonical, effective_expected)
+    new_stamp = write_guarded_atomic(
+        canonical,
+        prev_text,
+        has_bom=prev_has_bom,
+        expected=effective_expected,
+    )
+    stack.pop()
+    if stack:
+        # Restamp the new top entry to the post-restore stamp so subsequent
+        # undo() calls with expected=None do not treat our own restore as an
+        # external modification.
+        below_text, below_has_bom, _ = stack[-1]
+        stack[-1] = (below_text, below_has_bom, new_stamp)
+    return {"stamp": new_stamp, "restored": True}
