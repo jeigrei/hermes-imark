@@ -131,6 +131,115 @@ ${escapeInlineStyle(compactCss)}
 `
 writeFileSync(`${OUT}/shell.html`, shellHtml, 'utf8')
 
+const sha256Hex = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
+const expectedParts = [
+  {
+    id: 'bundle.css',
+    kind: 'css',
+    mime: 'text/css',
+    sha256: sha256Hex(compactCss),
+    byteLength: Buffer.byteLength(compactCss, 'utf8'),
+  },
+  {
+    id: 'mermaid.js',
+    kind: 'js',
+    mime: 'text/javascript',
+    sha256: sha256Hex(mermaidJs),
+    byteLength: Buffer.byteLength(mermaidJs, 'utf8'),
+  },
+  {
+    id: 'bundle.js',
+    kind: 'js',
+    mime: 'text/javascript',
+    sha256: sha256Hex(bundleJs),
+    byteLength: Buffer.byteLength(bundleJs, 'utf8'),
+  },
+]
+
+const bootstrapTemplate = readFileSync('src/bootstrap.js', 'utf8')
+const bootstrapScript = `\n${escapeInlineScript(
+  bootstrapTemplate.replace('__EXPECTED_PARTS_JSON__', `Object.freeze(${JSON.stringify(expectedParts)}.map((p) => Object.freeze(p)))`),
+)}\n    `
+const bootstrapScriptHash = `'sha256-${sha256Base64(bootstrapScript)}'`
+const BOOTSTRAP_CSP = [
+  "default-src 'none'",
+  'img-src data:',
+  "style-src 'unsafe-inline'",
+  'font-src data:',
+  `script-src ${bootstrapScriptHash} blob:`,
+  "connect-src 'none'",
+  "frame-src 'none'",
+  "object-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join('; ') + ';'
+
+const bootstrapHtml = `<!doctype html>
+<!--
+${mitNotice}
+
+Third-party dependency licences are listed in THIRD-PARTY.md (dist/THIRD-PARTY.md).
+-->
+<html lang="en" data-width="normal">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="${BOOTSTRAP_CSP}" />
+    <title>Imark</title>
+    <style>
+      #imark-bootstrap-status {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 13px;
+        line-height: 1.4;
+        color: #1f2328;
+        background: #ffffff;
+        text-align: center;
+        z-index: 9999;
+      }
+      #imark-bootstrap-status[data-state="error"] {
+        color: #cf222e;
+        background: #fff8f8;
+      }
+      #imark-bootstrap-title {
+        font-weight: 600;
+      }
+      #imark-bootstrap-detail {
+        opacity: 0.8;
+        max-width: 420px;
+        word-break: break-word;
+      }
+      @media (prefers-color-scheme: dark) {
+        #imark-bootstrap-status {
+          color: #e6edf3;
+          background: #0d1117;
+        }
+        #imark-bootstrap-status[data-state="error"] {
+          color: #ff7b72;
+          background: #1c1214;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="imark-bootstrap-status" data-state="loading" role="status" aria-live="polite">
+      <div id="imark-bootstrap-title">Loading Imark renderer…</div>
+      <div id="imark-bootstrap-detail">Initializing sandboxed bootstrap</div>
+    </div>
+    <main id="content"></main>
+    <script>${bootstrapScript}</script>
+  </body>
+</html>
+`
+writeFileSync(`${OUT}/bootstrap.html`, bootstrapHtml, 'utf8')
+
 // Generate third-party license notices from the exact esbuild metafiles.
 const meta = {
   inputs: { ...mermaid.metafile.inputs, ...result.metafile.inputs },
@@ -224,4 +333,4 @@ if (existsSync('LICENSE')) {
   copyFileSync('LICENSE', `${OUT}/LICENSE`)
 }
 
-console.log(`renderer → ${OUT}/{shell.html,mermaid.js,bundle.js,bundle.css,THIRD-PARTY.md,LICENSE} (${list.length} packages)`)
+console.log(`renderer → ${OUT}/{shell.html,bootstrap.html,mermaid.js,bundle.js,bundle.css,THIRD-PARTY.md,LICENSE} (${list.length} packages)`)

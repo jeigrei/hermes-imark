@@ -11,6 +11,7 @@ REAL_SAFETY_TEST = 'test_plugin_api.PluginApiTests.test_local_images_with_real_a
 MANDATORY_TESTS = frozenset({
     REAL_SAFETY_TEST,
     'test_plugin_declaration.PluginDeclarationTests.test_real_hermes_plugin_declaration_has_no_package_or_python_gate',
+    'test_renderer_bootstrap.BootstrapBuildAndApiTests.test_real_hermes_mount_auth',
 })
 
 

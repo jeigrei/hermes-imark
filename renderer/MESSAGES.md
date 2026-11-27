@@ -1,6 +1,40 @@
 # Imark Sandboxed Guest Renderer — Message Protocol
 
-This document defines the typed `postMessage` contract between the Hermes Desktop host pane (`desktop/plugin.js`) and the sandboxed Imark guest renderer (`renderer/dist/shell.html`, loaded inside `<SandboxedFrame sandbox="allow-scripts">` via `data:text/html;base64,...`).
+This document defines the typed `postMessage` contract between the Hermes Desktop host pane (`desktop/plugin.js`) and the sandboxed Imark guest renderer (`renderer/dist/bootstrap.html` + verified parts `bundle.css`, `mermaid.js`, `bundle.js`, loaded inside `<SandboxedFrame sandbox="allow-scripts">` via a `<1 MiB` `data:text/html;base64,...` URL).
+
+## Bootstrap Delivery & Trust Boundary (`imark-bootstrap/v1`)
+
+1. **Why a bootstrap shell:** `renderer/dist/shell.html` (~12.3 MB) produces a ~16.45M-char `data:` URL that exceeds Chromium/Electron's 2 MiB `url::kMaxURLChars` limit on `<iframe src="data:...">`. Instead, the host fetches `GET /api/plugins/imark/renderer-bootstrap` (authenticated via `ctx.rest`) and loads `bootstrapHtml` (~15 KB) as `data:text/html;base64,...` (`< 1 MiB`).
+2. **Opaque origin & Web Crypto:** Inside native `<iframe sandbox="allow-scripts" src="data:...">`, `window.origin` is `'null'` and `window.isSecureContext` is `false`, so `crypto.subtle` is `undefined`. (On the browser-hosted web intermediary path, `webapp-guest.html` nests a `srcdoc` guest where `window.origin` is `'null'`, `window.isSecureContext` is `true`, and `crypto.subtle` is present.) To work identically in both contexts without weakening the sandbox, the bootstrap's CSP-hashed inline `<script>` (`'sha256-...'`) uses `crypto.getRandomValues` for `bootNonce` and a self-contained pure-JS FIPS 180-4 SHA-256 implementation over UTF-8 bytes.
+3. **Trust boundary & why CSP `blob:` is NOT the integrity boundary:** `bootstrap.html` sets:
+   `default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'sha256-<bootstrapScriptHash>' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';`
+   - **CSP `blob:` admits *any* `blob:` script created by code already in the realm.** CSP alone does not verify `blob:` contents.
+   - **No unverified code can run:** Initially, only the CSP-hashed bootstrap `<script>` can execute. It pins the exact ordered `EXPECTED_PARTS` (`bundle.css`, `mermaid.js`, `bundle.js`), their `kind`, `byteLength`, and `sha256` hex digests inside its hashed script.
+   - It accepts messages strictly from `event.source === window.parent` (the host frame on native Desktop; on web, the `webapp-guest.html` shell, which only relays down from its own app-origin parent — integrity never rests on sender authentication alone), rejects out-of-order, duplicate, missing, malformed, or wrong-nonce/session messages, and verifies **all** parts' byte lengths and SHA-256 hashes **before** creating or executing **any** `blob:` URL.
+   - Before executing the verified `blob:` parts, it removes the bootstrap message listener so late/replayed `bootstrapInit`/`bootstrapPart` messages cannot re-trigger execution.
+   - Inline event handlers and `javascript:` URLs are blocked by the hash-only `script-src` (no `'unsafe-inline'` or `'unsafe-hashes'`). `<script>` elements inserted through `innerHTML` are inert. `shared/sanitize.js` strips `<script>`, `<iframe>`, `<object>`, `<embed>`, `<meta>`, `<base>`, `<form>`, `<link>`, `<style>`, event handlers, and unsafe URLs from rendered Markdown, and `frame-src 'none'` / `object-src 'none'` block subframes and plugins.
+   - The verified bundles (`bundle.js` and `mermaid.js`) contain zero `createObjectURL` or `createContextualFragment` calls (this invariant must be rechecked on every dependency bump).
+   - CSS retains `'unsafe-inline'` from the approved shell, but cannot fetch external resources or execute code (`img-src data:`, `font-src data:`, `connect-src 'none'`).
+
+### Bootstrap Handshake Messages
+
+| Direction | `type` | Payload Fields | Notes |
+| --- | --- | --- | --- |
+| Guest -> Host | `bootstrapReady` | `protocol: 'imark-bootstrap/v1'`, `bootNonce: string` | Emitted once on bootstrap load with a fresh 128-bit hex `bootNonce`. |
+| Host -> Guest | `bootstrapInit` | `protocol: 'imark-bootstrap/v1'`, `bootNonce: string`, `sessionId: string`, `totalParts: 3` | Sent once in response to `bootstrapReady`. `sessionId` is `[A-Za-z0-9_-]{16,128}`. |
+| Host -> Guest | `bootstrapPart` | `protocol: 'imark-bootstrap/v1'`, `bootNonce: string`, `sessionId: string`, `index: 0\|1\|2`, `id: string`, `kind: 'css'\|'js'`, `sha256: string`, `byteLength: number`, `data: string` | Sent in exact order `0: bundle.css`, `1: mermaid.js`, `2: bundle.js`. |
+| Guest -> Host | `bootstrapError` | `protocol: 'imark-bootstrap/v1'`, `code: string`, `message: string`, `bootNonce: string \| null`, `sessionId: string \| null` | Emitted on any validation, hash, sequencing, or timeout failure; guest also shows a visible error banner. |
+| Guest -> Host | `ready` | — | Emitted by `bundle.js` once all verified parts have executed and the document bridge is active. |
+
+### Host Integration Contract (`desktop/bootstrap_client.mjs`)
+
+- Fetch `/renderer-bootstrap`, build the `< 1 MiB` URL with `toBootstrapDataUrl(res.bootstrapHtml)`, and drive the handshake with `createBootstrapController({ frame, getFrameWindow, postToFrame, onStateChange, timeoutMs })`.
+- **Host frame-source authentication:** Always pass `frame` (or `getFrameWindow: () => frame.contentWindow`) to `createBootstrapController` and pass the raw `MessageEvent` (`event`) to `ctrl.handleMessage(event)`. The controller ignores any message where `event.source !== expectedWindow` (on web, `expectedWindow` is the `webapp-guest.html` shell window per `SandboxedFrame`'s relay contract), preventing rogue sibling frames from hijacking `bootstrapReady`, spoofing `ready`, or triggering `bootstrapError`. The host's own message listener must likewise verify `event.source === frame.contentWindow` before acting on any guest message.
+- **Guest reload handling:** If the authenticated frame reloads and sends `bootstrapReady` with a *new* `bootNonce`, `createBootstrapController` restarts the bootstrap session (generates a new `sessionId`, resends parts, resets the timeout timer). A duplicate `bootstrapReady` with the *same* `bootNonce` is ignored.
+- **Ordering rule 1 (`start` before load):** Call `ctrl.start(bundle)` **before** setting `frame.src` (native) or posting `hermes-preview-document` (web), because `bootstrapReady` arrives before the frame's `load` event.
+- **Ordering rule 2 (no non-bootstrap messages before `ready`):** Post **nothing** except bootstrap messages (`bootstrapInit`, `bootstrapPart`) until `ready` is received; any other parent message arriving during bootstrap fails the guest's bootstrap state machine (`unexpected_message`).
+- Surface `loading` and `failed` states visibly in the pane (never leave a silent blank pane) and call `controller.dispose()` on unmount/navigation to clean up timers.
+- Filter `hermes-guest-loaded` (sent by the browser-hosted Desktop `/assets/webapp-guest.html` intermediary) before handling guest commands.
 
 ## Security & Origin Rules
 

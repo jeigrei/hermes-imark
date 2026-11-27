@@ -80,6 +80,27 @@ def _load_plugin_modules() -> tuple[Any, Any, Any, Any]:
 _tools_mod, _comments_mod, _handshake_mod, _safety_mod = _load_plugin_modules()
 
 
+def _load_bootstrap_module() -> Any:
+    try:
+        from . import renderer_bootstrap as bootstrap_mod
+
+        return bootstrap_mod
+    except ImportError:
+        bootstrap_path = _PLUGIN_ROOT / "dashboard" / "renderer_bootstrap.py"
+        mod_name = f"{_safety_mod.__name__.rsplit('.', 2)[0]}.dashboard_renderer_bootstrap"
+        spec = importlib.util.spec_from_file_location(mod_name, bootstrap_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load renderer_bootstrap from {bootstrap_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+_bootstrap_mod = _load_bootstrap_module()
+_RENDERER_BOOTSTRAP_CANDIDATES = _bootstrap_mod.default_dist_candidates(_PLUGIN_ROOT)
+
+
 class _ImarkRoute(APIRoute):
     """Custom APIRoute that converts FastAPI/Pydantic 422 errors into 400 invalid_request without echoing input."""
 
@@ -685,3 +706,8 @@ def post_app_open(payload: PathPayload) -> dict[str, Any] | JSONResponse:
         "opened": True,
         "target": "app",
     }
+
+
+@router.get("/renderer-bootstrap", response_model=None)
+def get_renderer_bootstrap() -> dict[str, Any] | JSONResponse:
+    return _bootstrap_mod.load_renderer_bootstrap(_RENDERER_BOOTSTRAP_CANDIDATES, _error_response)
