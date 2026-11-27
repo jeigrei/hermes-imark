@@ -8,7 +8,7 @@ repo: https://github.com/jeigrei/hermes-imark
 sha: "0000000000000000000000000000000000000000"
 subdir: ""
 version: "0.1.0"
-description: "Review and annotate Markdown plans, specs, and docs in a docked Hermes Desktop Imark frame or macOS Imark.app — inline <!-- imark --> notes live inside the .md file itself (unlike redline's <file><ext>.redline.json sidecar or annotary's $HERMES_ROOT/annotary/ store). Disclosure — reads and atomically writes .md/.markdown files (enforcing agent.file_safety guards, no hardlinks/FIFOs/protected symlinks), reads local image files referenced by the Markdown document (magic-byte checked, 5 MiB per image, 20 MiB per document), writes transient review-handshake files to ~/.imark/pending (or $IMARK_PENDING_DIR), optionally launches macOS Imark.app shell-free via /usr/bin/open -a Imark, fetches pending reviews from the local backend at Desktop load, then polls every 5 s while a review or delivery is outstanding (pane open or not), and re-checks the open document every 5 s while the pane is visible, and submits review decisions into the active Hermes Desktop composer turn. No external PyPI runtime dependencies, no telemetry, and no self-updater."
+description: "Review and annotate Markdown plans, specs, and docs in a docked Hermes Desktop Imark frame or macOS Imark.app — inline <!-- imark --> notes live inside the .md file itself (unlike redline's <file><ext>.redline.json sidecar or annotary's $HERMES_ROOT/annotary/ store). Disclosure — reads and atomically writes .md/.markdown files (enforcing agent.file_safety guards, no hardlinks/FIFOs/protected symlinks), reads local image files referenced by the Markdown document (magic-byte checked, 5 MiB per image, 20 MiB per document), writes transient review-handshake files to ~/.imark/pending (or $IMARK_PENDING_DIR), optionally launches macOS Imark.app shell-free via /usr/bin/open -a Imark, fetches pending reviews from the local backend at Desktop load, then polls every 5 s while a review or delivery is outstanding (pane open or not), and re-checks the open document every 5 s while the pane is visible, and submits review decisions to the originating Hermes Desktop chat session's composer (delivery is refused without a recorded session ID; a hidden originating chat must be reopened and retried). No external PyPI runtime dependencies, no telemetry, and no self-updater."
 maintainer: jeigrei
 tier: community
 category: desktop
@@ -19,6 +19,8 @@ platforms:
   - macos
   - linux
 known_issues:
+  - "Interactive CLI /imark-review may reject surface local; ask the agent to call imark_review with target=app and wait=true."
+  - "When the originating Desktop chat is not visible, reopen it and click Retry to deliver the retained review decision."
   - "Windows is unsupported (core/handshake.py uses POSIX fcntl/flock at import time)."
   - "Imark.app native launch is macOS-only; Linux is untested."
   - "Optimistic Stamp(size, mtime_ns) concurrency is not a cross-process kernel lock; a narrow TOCTOU window exists before os.replace."

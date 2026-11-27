@@ -2,9 +2,13 @@
 
 Review and annotate Markdown plans, specs, and docs in a docked Hermes Desktop Imark pane or macOS `Imark.app` — inline `<!-- imark -->` notes live directly inside the `.md` / `.markdown` file.
 
+**Early beta:** tested on macOS; Linux is untested and Windows is unsupported. See [known issues](KNOWN_ISSUES.md), including the CLI review slash-command workaround and the need to retry review delivery when its originating chat is not visible.
+
 ## Installation
 
-Install and enable via Hermes Desktop deep link:
+**Pre-release status:** the repository URL below is not public yet. In testing with Hermes v0.23.3, installing this plugin directly from a Git source was blocked by the community-source security scanner's `CAUTION` verdict on bundled files. The catalog validator passes with warnings, but that does not mean direct installation succeeds. The findings must be reviewed before distribution; do not bypass a security warning without understanding it.
+
+After publication, the intended Hermes Desktop deep link is:
 
 `hermes://plugin/install?repo=jeigrei/hermes-imark&enable=1`
 
@@ -15,7 +19,7 @@ hermes plugins install https://github.com/jeigrei/hermes-imark
 hermes plugins enable imark
 ```
 
-Requires Hermes Agent `>=0.23.0`. No external PyPI runtime dependencies are declared; the plugin uses Python's standard library plus the host FastAPI runtime and Hermes's public `agent.file_safety` guards.
+Requires Hermes Agent `>=0.23.0` and a supported CPython 3.14 host (`>=3.14,<3.15` tested; see [DEVELOPMENT.md](DEVELOPMENT.md)). No external PyPI runtime dependencies are declared; the plugin uses Python's standard library plus the host FastAPI runtime and Hermes's public `agent.file_safety` guards. In Hermes Desktop, also enable the Desktop/UI half in **Capabilities → Plugins** (rescan if needed).
 
 ## In-file format vs. sidecar products
 
@@ -37,7 +41,7 @@ The only files written outside the target Markdown document are transient review
   - `imark_resolve(path, lines?, quotes?, date?)` — atomically stamp `resolved="YYYY-MM-DD"` onto matching `<!-- imark ... -->` opening lines (never deletes user notes).
 - **Pane-only / API mutations** (`dashboard/plugin_api.py`, not exposed as LLM tools):
   - From the docked Desktop pane, users can insert, update, remove, and resolve/unresolve `<!-- imark -->` comments, toggle task checkboxes, and undo the last document mutation.
-- **Slash commands**: `/imark <file.md>`, `/imark-review <file.md> [--wait] [--pane|--app]`, `/imark-notes <file.md> [--all] [--json]`.
+- **Slash commands**: `/imark <file.md>`, `/imark-review <file.md> [--wait] [--pane|--app]`, `/imark-notes <file.md> [--all] [--json]`. **Known CLI issue:** in an interactive `hermes --cli` session, `/imark-review` may reject the session as surface `local`. As a workaround, ask the agent to use `imark_review` on the file with `target="app"` and `wait=true`.
 - **Hook**: `post_tool_call` — optionally auto-opens newly written `*plan*.md`, `*spec*.md`, or `*rfc*.md` (and `docs/plans/*.md`) files when `auto_open_plans: true`, and broadcasts file-update events for open Desktop panes.
 - **Skill**: `imark-comments` — guidance for reading, addressing, and resolving inline `<!-- imark -->` notes.
 - **Desktop & Dashboard surfaces**:
@@ -57,7 +61,7 @@ The only files written outside the target Markdown document are transient review
 - **Local image reads**: When rendering Markdown that references local images, the backend reads allowlisted image files with magic-byte validation and a 5 MiB per image, 20 MiB per document cap.
 - **Pending handshake state**: `imark_review` and review decision endpoints write/consume JSON handshake files under `~/.imark/pending` (or `$IMARK_PENDING_DIR`).
 - **Optional shell-free Imark launch**: When targeting `Imark.app` on macOS, the plugin invokes `/usr/bin/open -a Imark ...` via `subprocess.run(..., shell=False)` (never a shell string).
-- **Composer turn submissions**: In Hermes Desktop, completing a review decision (**Approve** / **Send Back**) or submitting review feedback from the docked pane submits a structured message into the active composer turn for the bound session.
+- **Composer turn submissions**: In Hermes Desktop, review decisions (**Approve** / **Send Back**) and review feedback are directed to the originating chat session's composer, not whichever chat is currently active. Delivery is refused when no session ID was recorded. If the originating composer is not visible, open that conversation and click **Retry**; the decision is retained rather than sent to a different chat.
 
 ## Permissions, security, and limitations
 
