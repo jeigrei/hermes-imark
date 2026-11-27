@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Sequence
 
 try:
@@ -19,9 +20,13 @@ try:
         ReviewRequest,
         acknowledge_decision,
         consume_decision,
+        current_profile_name,
+        effective_delivery_mode,
+        format_review_prompt,
         recover_reviews,
         request_review,
         send_back_feedback,
+        set_delivery_mode,
         wait_for_decision,
         withdraw,
     )
@@ -42,9 +47,13 @@ except ImportError:
         ReviewRequest,
         acknowledge_decision,
         consume_decision,
+        current_profile_name,
+        effective_delivery_mode,
+        format_review_prompt,
         recover_reviews,
         request_review,
         send_back_feedback,
+        set_delivery_mode,
         wait_for_decision,
         withdraw,
     )
@@ -328,8 +337,26 @@ def _awaiting_reviewer_result(target: str, req: ReviewRequest) -> str:
     )
 
 
-def _pending_result(target: str, req: ReviewRequest, bounded_timeout: float) -> str:
+def _pending_result(
+    target: str,
+    req: ReviewRequest,
+    bounded_timeout: float,
+    *,
+    surface: str = "",
+) -> str:
     file_str = str(req.target)
+    if surface == "desktop":
+        message = (
+            "Review is still pending after timeout. The request remains active in async "
+            "Desktop mode; end your turn and the verdict will arrive in chat when the "
+            "reviewer decides."
+        )
+    else:
+        message = (
+            "Review is still pending after timeout. The request remains active; "
+            "ask the user to finish reviewing and call imark_review again with "
+            f"paths=[{json.dumps(file_str)}] to resume."
+        )
     return _json_ok(
         {
             "status": "pending",
@@ -338,11 +365,7 @@ def _pending_result(target: str, req: ReviewRequest, bounded_timeout: float) -> 
             "file": file_str,
             "ephemeral": req.ephemeral,
             "timeout_s": bounded_timeout,
-            "message": (
-                "Review is still pending after timeout. The request remains active; "
-                "ask the user to finish reviewing and call imark_review again with "
-                f"paths=[{json.dumps(file_str)}] to resume."
-            ),
+            "message": message,
         }
     )
 
@@ -359,6 +382,7 @@ def _decision_result(decision: ReviewDecision, target: str, req: ReviewRequest) 
                 "file": str(req.target),
                 "ephemeral": req.ephemeral,
                 "notes": decision.notes,
+                "prompt": format_review_prompt(decision, req.target, tool_name="imark_review"),
                 "decided_at": decision.decided_at,
                 "source": decision.source,
             }
@@ -381,7 +405,12 @@ def _decision_result(decision: ReviewDecision, target: str, req: ReviewRequest) 
     )
 
 
-def _find_matching_outstanding_review(resolved_paths: list[str]) -> ReviewRequest | None:
+def _find_matching_outstanding_review(
+    resolved_paths: list[str],
+    *,
+    session_id: str | None,
+    profile: str,
+) -> ReviewRequest | None:
     if len(resolved_paths) == 1:
         canonical_target = str(resolve_guarded_path(resolved_paths[0], write=False))
         source_canonicals: tuple[str, ...] | None = None
@@ -392,6 +421,11 @@ def _find_matching_outstanding_review(resolved_paths: list[str]) -> ReviewReques
         )
 
     for existing_req, _ in reversed(recover_reviews(include_decided=True)):
+        existing_profile = existing_req.profile or current_profile_name()
+        if existing_profile != profile:
+            continue
+        if existing_req.session_id != session_id:
+            continue
         if len(resolved_paths) == 1:
             if str(existing_req.canonical_path) == canonical_target:
                 return existing_req
@@ -414,6 +448,8 @@ def _show_review_on_target(target: str, req: ReviewRequest) -> tuple[str | None,
                 "canonical_path": str(req.canonical_path),
                 "ephemeral": req.ephemeral,
                 "session_id": req.session_id,
+                "profile": req.profile,
+                "deliveryMode": effective_delivery_mode(req),
             },
         )
         return None, None
@@ -485,9 +521,19 @@ def imark_review(args: dict[str, Any], *, ctx: Any = None, **kwargs: Any) -> str
     sleep_fn: Callable[[float], None] | None = kwargs.get("_sleep_fn")
     poll_s = float(kwargs.get("_poll_s", 0.5))
 
+    session_id = kwargs.get("conversation_id") or kwargs.get("session_id")
+    session_id_str = str(session_id) if session_id else None
+    active_profile = current_profile_name()
+    initial_delivery_mode = "async" if (surface == "desktop" and not should_wait) else "tool"
+    wait_deadline = (time.time() + bounded_timeout) if should_wait else None
+
     if resolved_paths is not None:
         try:
-            existing_req = _find_matching_outstanding_review(resolved_paths)
+            existing_req = _find_matching_outstanding_review(
+                resolved_paths,
+                session_id=session_id_str,
+                profile=active_profile,
+            )
         except SafetyError as exc:
             return _json_error("safety_denied", str(exc))
         except (HandshakeError, UnreadableError, ImarkError, OSError, ValueError) as exc:
@@ -498,6 +544,17 @@ def imark_review(args: dict[str, Any], *, ctx: Any = None, **kwargs: Any) -> str
             if decision is not None:
                 acknowledge_decision(existing_req)
                 return _decision_result(decision, target, existing_req)
+            if (
+                existing_req.delivery_mode != initial_delivery_mode
+                or existing_req.surface != surface
+                or (should_wait and existing_req.wait_deadline != wait_deadline)
+            ):
+                existing_req = set_delivery_mode(
+                    existing_req,
+                    initial_delivery_mode,
+                    wait_deadline=wait_deadline,
+                    surface=surface,
+                )
             err_code, err_msg = _show_review_on_target(target, existing_req)
             if err_code is not None:
                 return _json_error(err_code, err_msg or "Failed to launch Imark.app.")
@@ -511,7 +568,9 @@ def imark_review(args: dict[str, Any], *, ctx: Any = None, **kwargs: Any) -> str
                 sleep_fn=sleep_fn,
             )
             if decision is None:
-                return _pending_result(target, existing_req, bounded_timeout)
+                if surface == "desktop":
+                    existing_req = set_delivery_mode(existing_req, "async", wait_deadline=None)
+                return _pending_result(target, existing_req, bounded_timeout, surface=surface)
             acknowledge_decision(existing_req)
             return _decision_result(decision, target, existing_req)
 
@@ -521,8 +580,6 @@ def imark_review(args: dict[str, Any], *, ctx: Any = None, **kwargs: Any) -> str
         if isinstance(author_cfg, str) and author_cfg.strip()
         else (os.environ.get("USER") or "hermes")
     )
-    session_id = kwargs.get("conversation_id") or kwargs.get("session_id")
-    session_id_str = str(session_id) if session_id else None
 
     try:
         req = request_review(
@@ -531,6 +588,10 @@ def imark_review(args: dict[str, Any], *, ctx: Any = None, **kwargs: Any) -> str
             title=title,
             by=author,
             session_id=session_id_str,
+            profile=active_profile,
+            delivery_mode=initial_delivery_mode,
+            surface=surface,
+            wait_deadline=wait_deadline,
         )
     except SafetyError as exc:
         return _json_error("safety_denied", str(exc))
@@ -553,7 +614,9 @@ def imark_review(args: dict[str, Any], *, ctx: Any = None, **kwargs: Any) -> str
         sleep_fn=sleep_fn,
     )
     if decision is None:
-        return _pending_result(target, req, bounded_timeout)
+        if surface == "desktop":
+            req = set_delivery_mode(req, "async", wait_deadline=None)
+        return _pending_result(target, req, bounded_timeout, surface=surface)
 
     acknowledge_decision(req)
     return _decision_result(decision, target, req)

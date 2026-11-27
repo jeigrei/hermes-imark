@@ -18,10 +18,17 @@ from core.handshake import (
     MAX_WAIT_SECONDS,
     STALE_SWEEP_SECONDS,
     HandshakeError,
+    ReviewNotFoundError,
     ReviewRequest,
+    ReviewValidationError,
+    VerdictConflictError,
     acknowledge_decision,
+    approved_feedback,
     consume_decision,
     default_pending_dir,
+    format_review_prompt,
+    poll_pending_reviews,
+    record_review_decision,
     recover_reviews,
     request_review,
     send_back_feedback,
@@ -665,3 +672,116 @@ class HandshakeTests(HandshakeTestBase):
     def test_default_pending_dir_fallback(self) -> None:
         with patch.dict(os.environ, {"IMARK_PENDING_DIR": ""}, clear=False):
             self.assertEqual(default_pending_dir(), Path.home() / ".imark" / "pending")
+
+    def test_record_review_decision_validation_idempotency_and_prompts(self) -> None:
+        doc = self.tmp / "plan.md"
+        orphan_note = format_note(
+            quote="missing phrase",
+            body="Check this",
+            author="reviewer",
+            date="2026-11-26T12:00:00Z",
+        )
+        doc.write_text("# Plan\n\nBody text.\n\n" + orphan_note + "\n", encoding="utf-8")
+        other = self.tmp / "other.md"
+        other.write_text("# Other\n", encoding="utf-8")
+
+        req = request_review(doc, session_id="sess-1", profile="default")
+
+        # Validation failures
+        with self.assertRaises(ReviewNotFoundError):
+            record_review_decision(nonce="000000000000", decision="approve")
+        with self.assertRaises(ReviewValidationError) as ctx_prof:
+            record_review_decision(nonce=req.nonce, decision="approve", profile="other-prof")
+        self.assertEqual(ctx_prof.exception.code, "profile_mismatch")
+        with self.assertRaises(ReviewValidationError) as ctx_sess:
+            record_review_decision(nonce=req.nonce, decision="approve", session_id="sess-2")
+        self.assertEqual(ctx_sess.exception.code, "session_mismatch")
+        with self.assertRaises(ReviewValidationError) as ctx_path:
+            record_review_decision(nonce=req.nonce, decision="approve", path=other)
+        self.assertEqual(ctx_path.exception.code, "path_mismatch")
+
+        # Approve records native-compatible .decision.json without deleting pending files
+        rec_req, dec, delivery_state, newly = record_review_decision(
+            nonce=req.nonce,
+            decision="approve",
+            session_id="sess-1",
+            path=doc,
+            profile="default",
+        )
+        self.assertTrue(newly)
+        self.assertEqual(delivery_state, "decided")
+        self.assertEqual(rec_req.nonce, req.nonce)
+        self.assertTrue(req.pending_file.exists())
+        self.assertTrue(req.decision_file.exists())
+        native_payload = json.loads(req.decision_file.read_text(encoding="utf-8"))
+        self.assertEqual(native_payload["decision"], "approve")
+
+        # Approved prompt includes active notes and orphan warning
+        prompt = format_review_prompt(dec, doc)
+        self.assertIn("APPROVED", prompt)
+        self.assertIn("missing phrase", prompt)
+        self.assertIn("orphan", prompt.lower())
+
+        # Repeated same verdict is idempotent; switching verdict raises VerdictConflictError
+        _, dec2, ds2, newly2 = record_review_decision(nonce=req.nonce, decision="approve")
+        self.assertFalse(newly2)
+        self.assertEqual(ds2, "decided")
+        self.assertEqual(dec2.verdict, "approve")
+        with self.assertRaises(VerdictConflictError):
+            record_review_decision(nonce=req.nonce, decision="request-changes")
+
+        # Acknowledge cleans up pending files; repeated decide sees acknowledged
+        self.assertTrue(acknowledge_decision(req))
+        self.assertFalse(req.pending_file.exists())
+        self.assertFalse(req.decision_file.exists())
+        _, _, ds3, newly3 = record_review_decision(nonce=req.nonce, decision="approve")
+        self.assertFalse(newly3)
+        self.assertEqual(ds3, "acknowledged")
+
+    def test_poll_pending_reviews_detects_verdict_word_once_and_preserves_notes(self) -> None:
+        doc = self.tmp / "spec.md"
+        preexisting = format_note(
+            quote="revise",
+            body="Old verdict",
+            author="reviewer",
+            date="2026-11-25T10:00:00Z",
+        )
+        doc.write_text("# Spec\n\nrevise this later\n\n" + preexisting + "\n", encoding="utf-8")
+
+        req = request_review(doc, session_id="sess-a", profile="default")
+        # Preexisting verdict word is ignored
+        self.assertEqual(poll_pending_reviews(), [])
+
+        # Add a feedback note + a new 'revise' verdict note
+        feedback = format_note(
+            quote="this later",
+            body="Clarify section 2",
+            author="reviewer",
+            date="2026-11-26T12:01:00Z",
+        )
+        verdict = format_note(
+            quote="revise",
+            body="",
+            author="reviewer",
+            date="2026-11-26T12:02:00Z",
+        )
+        doc.write_text(
+            doc.read_text(encoding="utf-8") + "\n" + feedback + "\n" + verdict + "\n",
+            encoding="utf-8",
+        )
+
+        newly = poll_pending_reviews()
+        self.assertEqual(len(newly), 1)
+        got_req, got_dec = newly[0]
+        self.assertEqual(got_req.nonce, req.nonce)
+        self.assertFalse(got_dec.approved)
+        self.assertEqual(got_dec.source, "in_file_note")
+        self.assertEqual(len(got_dec.notes), 1)
+        self.assertEqual(got_dec.notes[0]["body"], "Clarify section 2")
+
+        # Subsequent poll does not duplicate transition
+        self.assertEqual(poll_pending_reviews(), [])
+        fb = format_review_prompt(got_dec, doc)
+        self.assertIn("THE REVIEWER DID NOT APPROVE THIS", fb)
+        self.assertIn("Clarify section 2", fb)
+        self.assertIn("orphan", fb.lower())

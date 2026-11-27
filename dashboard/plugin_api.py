@@ -13,7 +13,7 @@ import re
 import stat
 import sys
 import threading
-from typing import Any, Callable, Coroutine
+from typing import Any, Callable, Coroutine, Literal
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Request, Response
@@ -236,6 +236,24 @@ class DocUndoPayload(BaseModel):
     stamp: StampPayload
 
 
+class ReviewDecidePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    nonce: str
+    decision: Literal["approve", "request-changes"]
+    sessionId: str | None = None
+    path: str | None = None
+    profile: str | None = None
+
+
+class ReviewAcknowledgePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    nonce: str
+    sessionId: str | None = None
+    profile: str | None = None
+
+
 def _error_response(status_code: int, error: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
@@ -448,6 +466,80 @@ def _resolve_local_images(canonical_doc: Path, markdown: str) -> dict[str, str]:
     return local_images
 
 
+def _build_decided_payload(req: Any, dec: Any, delivery_state: str) -> dict[str, Any]:
+    return {
+        "nonce": req.nonce,
+        "file": str(req.target),
+        "canonicalPath": str(req.canonical_path),
+        "ephemeral": req.ephemeral,
+        "sessionId": req.session_id,
+        "profile": req.profile,
+        "deliveryMode": _handshake_mod.effective_delivery_mode(req),
+        "verdict": dec.verdict,
+        "approved": dec.approved,
+        "formattedPrompt": _handshake_mod.format_review_prompt(dec, req.target, tool_name="imark_review"),
+        "notes": dec.notes,
+        "decidedAt": dec.decided_at,
+        "source": dec.source,
+        "deliveryState": delivery_state,
+    }
+
+
+def _poll_and_broadcast_pending_reviews() -> list[dict[str, Any]]:
+    newly_decided_payloads: list[dict[str, Any]] = []
+    try:
+        newly_decided = _handshake_mod.poll_pending_reviews()
+    except Exception:
+        return newly_decided_payloads
+    for req, dec in newly_decided:
+        payload = _build_decided_payload(req, dec, "decided")
+        newly_decided_payloads.append(payload)
+        _tools_mod._broadcast_event("review.decided", payload)
+    return newly_decided_payloads
+
+
+_WATCHER_LOCK = threading.Lock()
+_WATCHER_STOP = threading.Event()
+_WATCHER_THREAD: threading.Thread | None = None
+
+
+def _review_watcher_loop() -> None:
+    while not _WATCHER_STOP.is_set():
+        _poll_and_broadcast_pending_reviews()
+        try:
+            has_pending = any(
+                dec is None for _, dec in _handshake_mod.recover_reviews(include_decided=False)
+            )
+        except Exception:
+            has_pending = False
+        _WATCHER_STOP.wait(0.5 if has_pending else 2.0)
+
+
+def start_review_watcher() -> None:
+    """Start the background review poller if not disabled and not already running."""
+    global _WATCHER_THREAD
+    if os.environ.get("IMARK_DISABLE_WATCHER", "").strip() == "1":
+        return
+    with _WATCHER_LOCK:
+        if _WATCHER_THREAD is not None and _WATCHER_THREAD.is_alive():
+            return
+        _WATCHER_STOP.clear()
+        t = threading.Thread(target=_review_watcher_loop, name="imark-review-watcher", daemon=True)
+        _WATCHER_THREAD = t
+        t.start()
+
+
+def stop_review_watcher(timeout: float = 2.0) -> None:
+    """Stop the background review poller (used by tests and shutdown)."""
+    global _WATCHER_THREAD
+    with _WATCHER_LOCK:
+        t = _WATCHER_THREAD
+        _WATCHER_STOP.set()
+        _WATCHER_THREAD = None
+    if t is not None and t.is_alive():
+        t.join(timeout=timeout)
+
+
 def _find_active_review(canonical: Path) -> dict[str, Any] | None:
     canon_str = str(canonical)
     try:
@@ -457,16 +549,29 @@ def _find_active_review(canonical: Path) -> dict[str, Any] | None:
 
     for req, dec in reversed(reviews):
         if str(req.canonical_path) == canon_str:
-            return {
+            out: dict[str, Any] = {
                 "nonce": req.nonce,
                 "file": str(req.target),
+                "canonicalPath": str(req.canonical_path),
                 "ephemeral": req.ephemeral,
                 "by": req.by,
                 "at": req.at,
                 "sessionId": req.session_id,
+                "profile": req.profile,
+                "deliveryMode": _handshake_mod.effective_delivery_mode(req),
                 "status": "decided" if dec is not None else "pending",
+                "deliveryState": "decided" if dec is not None else "pending",
                 "verdict": dec.verdict if dec is not None else None,
             }
+            if dec is not None:
+                out["approved"] = dec.approved
+                out["formattedPrompt"] = _handshake_mod.format_review_prompt(
+                    dec, req.target, tool_name="imark_review"
+                )
+                out["notes"] = dec.notes
+                out["decidedAt"] = dec.decided_at
+                out["source"] = dec.source
+            return out
     return None
 
 
@@ -523,6 +628,7 @@ def post_doc_read(payload: PathPayload) -> dict[str, Any] | JSONResponse:
         path = _require_non_empty_path(payload.path)
         canonical, content, _, stamp = _safety_mod.read_guarded_text(path)
         notes = _comments_mod.parse_notes(content)
+        _poll_and_broadcast_pending_reviews()
         active_review = _find_active_review(canonical)
         local_images = _resolve_local_images(canonical, content)
     except Exception as exc:
@@ -553,6 +659,7 @@ def post_doc_save(payload: DocSavePayload) -> dict[str, Any] | JSONResponse:
     except Exception as exc:
         return _handle_core_exception(exc)
 
+    _poll_and_broadcast_pending_reviews()
     return {
         "ok": True,
         "stamp": _serialize_stamp(res["stamp"]),
@@ -586,6 +693,7 @@ def post_comment_insert(payload: CommentInsertPayload) -> dict[str, Any] | JSONR
     except Exception as exc:
         return _handle_core_exception(exc)
 
+    _poll_and_broadcast_pending_reviews()
     return {
         "ok": True,
         "stamp": _serialize_stamp(res["stamp"]),
@@ -750,3 +858,126 @@ def post_app_open(payload: PathPayload) -> dict[str, Any] | JSONResponse:
 @router.get("/renderer-bootstrap", response_model=None)
 def get_renderer_bootstrap() -> dict[str, Any] | JSONResponse:
     return _bootstrap_mod.load_renderer_bootstrap(_RENDERER_BOOTSTRAP_CANDIDATES, _error_response)
+
+
+@router.get("/review/pending", response_model=None)
+def get_review_pending(
+    sessionId: str | None = None,
+    path: str | None = None,
+) -> dict[str, Any] | JSONResponse:
+    start_review_watcher()
+    _poll_and_broadcast_pending_reviews()
+
+    canonical_filter: str | None = None
+    if path is not None and path.strip():
+        try:
+            canonical_filter = str(_safety_mod.resolve_guarded_path(path.strip(), write=False))
+        except Exception as exc:
+            return _handle_core_exception(exc)
+
+    try:
+        items = _handshake_mod.recover_reviews(session_id=sessionId, include_decided=True)
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    reviews: list[dict[str, Any]] = []
+    for req, dec in items:
+        if canonical_filter is not None and str(req.canonical_path) != canonical_filter:
+            continue
+        if dec is not None:
+            entry = _build_decided_payload(req, dec, "decided")
+            entry["status"] = "decided"
+        else:
+            entry = {
+                "nonce": req.nonce,
+                "file": str(req.target),
+                "canonicalPath": str(req.canonical_path),
+                "ephemeral": req.ephemeral,
+                "sessionId": req.session_id,
+                "profile": req.profile,
+                "deliveryMode": _handshake_mod.effective_delivery_mode(req),
+                "by": req.by,
+                "at": req.at,
+                "status": "pending",
+                "deliveryState": "pending",
+            }
+        reviews.append(entry)
+
+    return {"ok": True, "reviews": reviews}
+
+
+@router.post("/review/decide", response_model=None)
+def post_review_decide(payload: ReviewDecidePayload) -> dict[str, Any] | JSONResponse:
+    start_review_watcher()
+    try:
+        req, dec, delivery_state, newly_decided = _handshake_mod.record_review_decision(
+            nonce=payload.nonce,
+            decision=payload.decision,
+            session_id=payload.sessionId,
+            path=payload.path,
+            profile=payload.profile,
+        )
+    except _handshake_mod.ReviewNotFoundError as exc:
+        return _error_response(404, "review_not_found", str(exc))
+    except _handshake_mod.VerdictConflictError as exc:
+        return _error_response(409, "verdict_conflict", str(exc))
+    except _handshake_mod.ReviewInactiveError as exc:
+        return _error_response(409, "review_inactive", str(exc))
+    except _handshake_mod.ReviewValidationError as exc:
+        status_code = 403 if exc.code == "profile_mismatch" else 409
+        return _error_response(status_code, exc.code, str(exc))
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    result = _build_decided_payload(req, dec, delivery_state)
+    if newly_decided:
+        _tools_mod._broadcast_event("review.decided", result)
+
+    return {
+        "ok": True,
+        **result,
+        "alreadyDecided": not newly_decided,
+    }
+
+
+@router.post("/review/acknowledge", response_model=None)
+def post_review_acknowledge(payload: ReviewAcknowledgePayload) -> dict[str, Any] | JSONResponse:
+    found = _handshake_mod.get_review_by_nonce(payload.nonce)
+    if found is None:
+        return _error_response(404, "review_not_found", f"Review {payload.nonce!r} was not found.")
+
+    req, _, status = found
+    expected_profile = req.profile or _handshake_mod.current_profile_name()
+    if payload.profile is not None and payload.profile.strip() != expected_profile:
+        return _error_response(
+            403,
+            "profile_mismatch",
+            f"Review {req.nonce} belongs to profile {expected_profile!r}, not {payload.profile!r}.",
+        )
+    if payload.sessionId is not None and req.session_id is not None and payload.sessionId != req.session_id:
+        return _error_response(
+            409,
+            "session_mismatch",
+            f"Review {req.nonce} belongs to session {req.session_id!r}, not {payload.sessionId!r}.",
+        )
+    if status == "pending":
+        return _error_response(409, "review_not_decided", f"Review {req.nonce} has not been decided yet.")
+    if status in ("withdrawn", "superseded"):
+        return _error_response(409, "review_inactive", f"Review {req.nonce} is {status}.")
+    if status == "acknowledged":
+        return {
+            "ok": True,
+            "nonce": req.nonce,
+            "acknowledged": False,
+            "alreadyAcknowledged": True,
+            "deliveryState": "acknowledged",
+        }
+
+    acked = _handshake_mod.acknowledge_decision(req)
+    return {
+        "ok": True,
+        "nonce": req.nonce,
+        "acknowledged": bool(acked),
+        "alreadyAcknowledged": not acked,
+        "deliveryState": "acknowledged",
+    }

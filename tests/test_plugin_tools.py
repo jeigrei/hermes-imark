@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
@@ -19,6 +20,44 @@ if str(REPO_ROOT) not in sys.path:
 import __init__ as imark_plugin  # noqa: E402
 import schemas  # noqa: E402
 import tools  # noqa: E402
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+_GUARD_PATCHES: list[Any] = []
+
+
+def _guarded_subprocess_call(orig: Callable[..., Any], fn_name: str) -> Callable[..., Any]:
+    def _wrapper(*args: Any, **kwargs: Any) -> Any:
+        cmd = args[0] if args else kwargs.get("args")
+        head = ""
+        if isinstance(cmd, (list, tuple)) and cmd:
+            head = os.path.basename(str(cmd[0]))
+        elif isinstance(cmd, str):
+            head = os.path.basename(cmd.split()[0]) if cmd.strip() else ""
+        if head in {"open", "osascript"}:
+            raise AssertionError(f"Unmocked {fn_name} invocation of {cmd!r} in headless test")
+        return orig(*args, **kwargs)
+
+    return _wrapper
+
+
+def setUpModule() -> None:
+    p_run = mock.patch(
+        "subprocess.run",
+        side_effect=_guarded_subprocess_call(_ORIG_SUBPROCESS_RUN, "subprocess.run"),
+    )
+    p_popen = mock.patch(
+        "subprocess.Popen",
+        side_effect=_guarded_subprocess_call(_ORIG_SUBPROCESS_POPEN, "subprocess.Popen"),
+    )
+    p_run.start()
+    p_popen.start()
+    _GUARD_PATCHES.extend([p_run, p_popen])
+
+
+def tearDownModule() -> None:
+    while _GUARD_PATCHES:
+        _GUARD_PATCHES.pop().stop()
 
 
 class FakePluginContext:
@@ -250,6 +289,8 @@ class PluginToolsTests(unittest.TestCase):
         self.assertIn("Never delete user notes", skill_text)
         self.assertIn("Ask on orphans", skill_text)
         self.assertIn("::imark{", skill_text)
+        self.assertIn("absolute or `~/` path", skill_text)
+        self.assertNotIn('::imark{file="PLAN.md"}', skill_text)
 
         self.assertEqual(ctx.config_writes, [])
 
@@ -805,6 +846,124 @@ class PluginToolsTests(unittest.TestCase):
             for name in loaded_names:
                 sys.modules.pop(name, None)
             sys.modules.update(saved_core)
+
+    def test_session_b_cannot_consume_or_acknowledge_session_a_decision(self) -> None:
+        from core.handshake import current_profile_name, get_review_by_nonce, record_review_decision
+
+        desktop_ctx = FakePluginContext(surface="desktop", cwd=str(self.work_dir))
+        imark_plugin.register(desktop_ctx)
+
+        res_a = json.loads(
+            tools.imark_review(
+                {"paths": ["PLAN.md"], "wait": False},
+                ctx=desktop_ctx,
+                conversation_id="sess-A",
+            )
+        )
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(res_a["status"], "awaiting_reviewer")
+        nonce_a = res_a["nonce"]
+
+        record_review_decision(
+            nonce=nonce_a,
+            decision="request-changes",
+            session_id="sess-A",
+            profile=current_profile_name(),
+        )
+
+        # Session B calls imark_review on the same path -> must NOT get or ack A's decision
+        res_b = json.loads(
+            tools.imark_review(
+                {"paths": ["PLAN.md"], "wait": False},
+                ctx=desktop_ctx,
+                conversation_id="sess-B",
+            )
+        )
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(res_b["status"], "awaiting_reviewer")
+        self.assertNotEqual(res_b["nonce"], nonce_a)
+
+        found_a = get_review_by_nonce(nonce_a)
+        assert found_a is not None
+        self.assertEqual(found_a[2], "decided")
+
+        # Session A can still consume its own decision
+        res_a_done = json.loads(
+            tools.imark_review(
+                {"paths": ["PLAN.md"], "wait": False},
+                ctx=desktop_ctx,
+                conversation_id="sess-A",
+            )
+        )
+        self.assertEqual(res_a_done["status"], "changes_requested")
+        self.assertEqual(res_a_done["nonce"], nonce_a)
+        found_a_after = get_review_by_nonce(nonce_a)
+        assert found_a_after is not None
+        self.assertEqual(found_a_after[2], "acknowledged")
+
+    def test_delivery_mode_tool_while_blocking_and_flips_async_on_desktop_timeout(self) -> None:
+        from core.handshake import get_review_by_nonce
+
+        desktop_ctx = FakePluginContext(surface="desktop", cwd=str(self.work_dir))
+        imark_plugin.register(desktop_ctx)
+
+        t = [0.0]
+
+        def fake_clock() -> float:
+            return t[0]
+
+        def fake_sleep(dt: float) -> None:
+            t[0] += dt
+
+        # Non-blocking desktop -> async
+        res_async = json.loads(
+            tools.imark_review(
+                {"paths": ["PLAN.md"], "wait": False},
+                ctx=desktop_ctx,
+                conversation_id="sess-async",
+            )
+        )
+        found_async = get_review_by_nonce(res_async["nonce"])
+        assert found_async is not None
+        self.assertEqual(found_async[0].delivery_mode, "async")
+
+        # Blocking desktop timeout -> starts 'tool', flips to 'async' on timeout
+        res_timeout = json.loads(
+            tools.imark_review(
+                {"paths": ["PLAN.md"], "wait": True, "timeout_s": 5},
+                ctx=desktop_ctx,
+                conversation_id="sess-wait",
+                _clock=fake_clock,
+                _sleep_fn=fake_sleep,
+                _poll_s=5.0,
+            )
+        )
+        self.assertEqual(res_timeout["status"], "pending")
+        self.assertIn("end your turn", res_timeout["message"].lower())
+        found_wait = get_review_by_nonce(res_timeout["nonce"])
+        assert found_wait is not None
+        self.assertEqual(found_wait[0].delivery_mode, "async")
+
+        # CLI timeout -> remains 'tool' so Desktop never auto-submits it
+        cli_ctx = FakePluginContext(surface="cli", cwd=str(self.work_dir))
+        t[0] = 0.0
+        with mock.patch.object(tools, "_launch_imark_app", return_value=(None, None)) as mock_launch:
+            res_cli = json.loads(
+                tools.imark_review(
+                    {"paths": ["PLAN.md"], "timeout_s": 5},
+                    ctx=cli_ctx,
+                    conversation_id="sess-cli",
+                    _clock=fake_clock,
+                    _sleep_fn=fake_sleep,
+                    _poll_s=5.0,
+                )
+            )
+            mock_launch.assert_called_once()
+        self.assertEqual(res_cli["status"], "pending")
+        self.assertIn("imark_review again", res_cli["message"])
+        found_cli = get_review_by_nonce(res_cli["nonce"])
+        assert found_cli is not None
+        self.assertEqual(found_cli[0].delivery_mode, "tool")
 
 
 if __name__ == "__main__":

@@ -55,6 +55,10 @@ function loadPluginExports() {
     'toBootstrapDataUrl',
     'validateBootstrapBundle',
     'createBootstrapController',
+    'validateImarkDirectiveAttrs',
+    'createImarkRuntime',
+    'ImarkDirectiveCard',
+    'ImarkStatusIndicator',
     'ImarkPane',
   ]
   transformed += `\n;Object.assign(globalThis.__EXPORTS__, { ${exportedNames.join(', ')} });`
@@ -87,9 +91,12 @@ function loadPluginExports() {
       EmptyState: 'EmptyState',
       ErrorState: 'ErrorState',
       Input: 'Input',
+      PALETTE_AREA: 'palette',
       PANES_AREA: 'panes',
+      STATUSBAR_AREAS: { left: 'statusbar.left', right: 'statusbar.right' },
       SandboxedFrame: 'SandboxedFrame',
       StatusDot: 'StatusDot',
+      TRANSCRIPT_DIRECTIVE_AREA: 'transcript.directives',
       Textarea: 'Textarea',
       gatewayActivationEpoch: () => 1,
       host: { state: {} },
@@ -134,7 +141,7 @@ test('static checks: imports, no raw webview, no hardcoded colors, uses --ui-* t
   assert.ok(pluginSource.includes('PANES_AREA'), 'Must register in PANES_AREA')
 })
 
-test('plugin registration: registers PANES_AREA right dock 540px and cleans up on dispose', () => {
+test('plugin registration: registers PANES_AREA, TRANSCRIPT_DIRECTIVE_AREA, STATUSBAR_AREAS, PALETTE_AREA and cleans up on dispose', () => {
   const registrations = []
   const disposers = []
   const ctx = {
@@ -148,13 +155,69 @@ test('plugin registration: registers PANES_AREA right dock 540px and cleans up o
   }
   assert.equal(mod.default.id, 'imark')
   mod.default.register(ctx)
-  assert.equal(registrations.length, 1)
-  assert.equal(registrations[0].area, 'panes')
-  assert.equal(registrations[0].data.placement, 'right')
-  assert.equal(registrations[0].data.width, '540px')
-  assert.equal(typeof registrations[0].render, 'function')
+  const pane = registrations.find((r) => r.area === 'panes')
+  assert.ok(pane, 'Must register PANES_AREA')
+  assert.equal(pane.data.placement, 'right')
+  assert.equal(pane.data.width, '540px')
+  assert.equal(typeof pane.render, 'function')
+
+  const directive = registrations.find((r) => r.area === 'transcript.directives')
+  assert.ok(directive, 'Must register TRANSCRIPT_DIRECTIVE_AREA')
+  assert.equal(directive.data.name, 'imark')
+  assert.equal(typeof directive.data.render, 'function')
+
+  const statusbar = registrations.find((r) => r.area === 'statusbar.right')
+  assert.ok(statusbar, 'Must register STATUSBAR_AREAS.right')
+  assert.equal(typeof statusbar.render, 'function')
+
+  const paletteItems = registrations.filter((r) => r.area === 'palette')
+  assert.ok(paletteItems.length >= 2, 'Must register PALETTE_AREA commands')
+  assert.ok(paletteItems.some((p) => p.data.id === 'imark.openReader'))
+
   assert.equal(disposers.length, 1)
   disposers[0]()
+})
+
+test('validateImarkDirectiveAttrs: validates file/line/title and rejects untrusted/garbage attrs', () => {
+  const validAbs = structuredClone(
+    mod.validateImarkDirectiveAttrs({ file: '/abs/docs/PLAN.md', line: '42', title: 'Implementation Plan' }),
+  )
+  assert.deepEqual(validAbs, {
+    ok: true,
+    file: '/abs/docs/PLAN.md',
+    line: 42,
+    title: 'Implementation Plan',
+  })
+
+  const validHome = structuredClone(
+    mod.validateImarkDirectiveAttrs({ file: '~/docs/PLAN.md' }),
+  )
+  assert.deepEqual(validHome, {
+    ok: true,
+    file: '~/docs/PLAN.md',
+    line: null,
+    title: '',
+  })
+
+  for (const bad of [
+    null,
+    {},
+    { file: '' },
+    { file: 'PLAN.md' },
+    { file: 'docs/PLAN.md' },
+    { file: './PLAN.md' },
+    { file: '~other/PLAN.md' },
+    { file: '/abs/README.txt' },
+    { file: '/abs/../secret.md' },
+    { file: 'https://evil.com/plan.md' },
+    { file: 'javascript:alert(1).md' },
+    { file: '\\\\server\\share\\plan.md' },
+    { file: '/abs/plan.md', line: '0' },
+    { file: '/abs/plan.md', line: 'abc' },
+    { file: '/abs/plan\x00.md' },
+  ]) {
+    assert.equal(mod.validateImarkDirectiveAttrs(bad).ok, false)
+  }
 })
 
 test('validateGuestMessage: accepts valid Guest -> Host messages and ignores hermes-guest-loaded', () => {

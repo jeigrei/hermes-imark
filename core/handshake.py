@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -58,6 +59,42 @@ class HandshakeError(ImarkError):
     """Raised when review registration, state persistence, or input fails."""
 
 
+class ReviewNotFoundError(HandshakeError):
+    """Raised when a review nonce does not exist."""
+
+
+class ReviewInactiveError(HandshakeError):
+    """Raised when a review is withdrawn or superseded."""
+
+
+class VerdictConflictError(HandshakeError):
+    """Raised when a repeated decision attempts to switch verdict."""
+
+
+class ReviewValidationError(HandshakeError):
+    """Raised when review profile, session, or path validation fails."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def current_profile_name() -> str:
+    """Return the active Hermes profile name without hard-failing outside Hermes."""
+    env_profile = os.environ.get("HERMES_PROFILE", "").strip()
+    if env_profile:
+        return env_profile
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = Path(os.fspath(get_hermes_home())).resolve()
+        if home.parent.name == "profiles" and home.name:
+            return home.name
+    except Exception:
+        pass
+    return "default"
+
+
 @dataclass(frozen=True)
 class ReviewRequest:
     """Registered Imark review request."""
@@ -71,6 +108,10 @@ class ReviewRequest:
     by: str
     at: str
     session_id: str | None = None
+    profile: str | None = None
+    delivery_mode: str = "tool"
+    surface: str | None = None
+    wait_deadline: float | None = None
     ephemeral: bool = False
     before_lines: tuple[str, ...] = ()
     source_files: tuple[str, ...] = ()
@@ -86,6 +127,10 @@ class ReviewRequest:
             "by": self.by,
             "at": self.at,
             "session_id": self.session_id,
+            "profile": self.profile,
+            "delivery_mode": self.delivery_mode,
+            "surface": self.surface,
+            "wait_deadline": self.wait_deadline,
             "ephemeral": self.ephemeral,
             "before_lines": list(self.before_lines),
             "source_files": list(self.source_files),
@@ -93,6 +138,18 @@ class ReviewRequest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ReviewRequest:
+        raw_mode = str(data.get("delivery_mode") or "tool")
+        delivery_mode = raw_mode if raw_mode in ("async", "tool") else "tool"
+        raw_surface = data.get("surface")
+        surface = raw_surface.strip().lower() if isinstance(raw_surface, str) and raw_surface.strip() else None
+        raw_deadline = data.get("wait_deadline")
+        wait_deadline = (
+            float(raw_deadline)
+            if isinstance(raw_deadline, (int, float))
+            and not isinstance(raw_deadline, bool)
+            and math.isfinite(raw_deadline)
+            else None
+        )
         return cls(
             nonce=str(data["nonce"]),
             target=Path(str(data["target"])),
@@ -103,6 +160,10 @@ class ReviewRequest:
             by=str(data.get("by", "hermes")),
             at=str(data.get("at", "")),
             session_id=data.get("session_id"),
+            profile=data.get("profile"),
+            delivery_mode=delivery_mode,
+            surface=surface,
+            wait_deadline=wait_deadline,
             ephemeral=bool(data.get("ephemeral", False)),
             before_lines=tuple(str(x) for x in data.get("before_lines", ())),
             source_files=tuple(str(x) for x in data.get("source_files", ())),
@@ -406,6 +467,10 @@ def request_review(
     pending_dir: str | os.PathLike[str] | None = None,
     by: str = "hermes",
     session_id: str | None = None,
+    profile: str | None = None,
+    delivery_mode: str = "tool",
+    surface: str | None = None,
+    wait_deadline: float | None = None,
 ) -> ReviewRequest:
     """Register an Imark review request and persist recoverable state.
 
@@ -413,6 +478,8 @@ def request_review(
     - Multiple document paths or ``content`` string: writes ephemeral
       ``<nonce>.md`` with ``imark: review`` frontmatter and ``## Decision`` footer.
     """
+    if delivery_mode not in ("async", "tool"):
+        raise HandshakeError(f"Invalid delivery_mode {delivery_mode!r}; expected 'async' or 'tool'.")
     if path is not None and content is not None:
         raise HandshakeError("Pass either 'path' or 'content', not both.")
     if path is None and content is None:
@@ -519,6 +586,16 @@ def request_review(
 
     assert target_abs is not None and target_canonical is not None
 
+    active_profile = profile.strip() if isinstance(profile, str) and profile.strip() else current_profile_name()
+    clean_surface = surface.strip().lower() if isinstance(surface, str) and surface.strip() else None
+    clean_deadline = (
+        float(wait_deadline)
+        if isinstance(wait_deadline, (int, float))
+        and not isinstance(wait_deadline, bool)
+        and math.isfinite(wait_deadline)
+        else None
+    )
+
     req = ReviewRequest(
         nonce=created_nonce,
         target=target_abs,
@@ -529,6 +606,10 @@ def request_review(
         by=by,
         at=at_iso,
         session_id=session_id,
+        profile=active_profile,
+        delivery_mode=delivery_mode,
+        surface=clean_surface,
+        wait_deadline=clean_deadline,
         ephemeral=ephemeral,
         before_lines=tuple(before),
         source_files=source_files,
@@ -550,6 +631,7 @@ def request_review(
             "request": req.to_dict(),
             "canonical_path": canon_str,
             "session_id": req.session_id,
+            "profile": req.profile,
             "created_at": req.at,
             "decision": None,
         }
@@ -557,6 +639,58 @@ def request_review(
 
     _with_state_lock(_persist)
     return req
+
+
+_UNSET = object()
+
+
+def effective_delivery_mode(request: ReviewRequest, *, now: float | None = None) -> str:
+    """Return 'async' or 'tool', promoting expired Desktop 'tool' waits to 'async'."""
+    if request.delivery_mode == "async":
+        return "async"
+    if request.surface == "desktop" and request.wait_deadline is not None:
+        current = time.time() if now is None else float(now)
+        if current >= request.wait_deadline:
+            return "async"
+    return request.delivery_mode
+
+
+def set_delivery_mode(
+    request: ReviewRequest,
+    delivery_mode: str,
+    *,
+    wait_deadline: float | None | object = _UNSET,
+    surface: str | None | object = _UNSET,
+) -> ReviewRequest:
+    """Update and persist ``delivery_mode`` ('async' or 'tool') for an active review."""
+    if delivery_mode not in ("async", "tool"):
+        raise HandshakeError(f"Invalid delivery_mode {delivery_mode!r}; expected 'async' or 'tool'.")
+
+    def _update(state: dict[str, Any], state_path: Path) -> ReviewRequest:
+        entry = state["reviews"].get(request.nonce)
+        if isinstance(entry, dict) and isinstance(entry.get("request"), dict):
+            entry["request"]["delivery_mode"] = delivery_mode
+            if wait_deadline is not _UNSET:
+                entry["request"]["wait_deadline"] = (
+                    float(wait_deadline)
+                    if isinstance(wait_deadline, (int, float))
+                    and not isinstance(wait_deadline, bool)
+                    and math.isfinite(wait_deadline)
+                    else None
+                )
+            elif delivery_mode == "async":
+                entry["request"]["wait_deadline"] = None
+            if surface is not _UNSET:
+                entry["request"]["surface"] = (
+                    surface.strip().lower()
+                    if isinstance(surface, str) and surface.strip()
+                    else None
+                )
+            _atomic_write_json(state_path, state)
+            return ReviewRequest.from_dict(entry["request"])
+        return request
+
+    return _with_state_lock(_update)
 
 
 def _read_decision_file(decision_file: Path) -> dict[str, Any] | None:
@@ -853,3 +987,217 @@ def send_back_feedback(
             format_notes(notes),
         ]
     )
+
+
+def approved_feedback(
+    result: ReviewDecision | dict[str, Any],
+    file: str | os.PathLike[str],
+) -> str:
+    """Format the approval prompt including any active notes and orphan warning."""
+    if isinstance(result, ReviewDecision):
+        notes = result.notes
+    else:
+        notes = list(result.get("notes") or [])
+
+    file_str = os.fspath(file)
+    lines = [
+        f"THE REVIEWER APPROVED THIS DOCUMENT: {file_str}",
+        "",
+        "You may proceed.",
+    ]
+    if notes:
+        lines.extend(
+            [
+                "",
+                "Active notes were also left on the document — review them before proceeding.",
+                "Treat any note marked orphan as having lost its anchor — the paragraph above",
+                "it is not reliably what it refers to, so ask instead of assuming.",
+                "Do not delete reviewer notes; stamp resolved=\"<date>\" once addressed.",
+                "",
+                format_notes(notes),
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "No active notes. (Note: any note marked orphan has lost its anchor; ask instead of assuming.)",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def format_review_prompt(
+    result: ReviewDecision | dict[str, Any],
+    file: str | os.PathLike[str],
+    tool_name: str = "imark_review",
+) -> str:
+    """Format the prompt delivered to the agent session for an approved or send-back decision."""
+    approved = result.approved if isinstance(result, ReviewDecision) else bool(result.get("approved"))
+    if approved:
+        return approved_feedback(result, file)
+    return send_back_feedback(result, file, tool_name=tool_name)
+
+
+def get_review_by_nonce(nonce: str) -> tuple[ReviewRequest, ReviewDecision | None, str] | None:
+    """Return ``(request, decision, status)`` for ``nonce`` if present in persisted state."""
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{12}", nonce):
+        return None
+
+    def _read(state: dict[str, Any], _state_path: Path) -> tuple[ReviewRequest, ReviewDecision | None, str] | None:
+        entry = state["reviews"].get(nonce)
+        if not isinstance(entry, dict):
+            return None
+        req_data = entry.get("request")
+        if not isinstance(req_data, dict):
+            return None
+        req = ReviewRequest.from_dict(req_data)
+        dec_data = entry.get("decision")
+        dec = ReviewDecision.from_dict(dec_data) if isinstance(dec_data, dict) else None
+        status = str(entry.get("status") or "pending")
+        return req, dec, status
+
+    return _with_state_lock(_read)
+
+
+def record_review_decision(
+    *,
+    nonce: str,
+    decision: str,
+    session_id: str | None = None,
+    path: str | os.PathLike[str] | None = None,
+    profile: str | None = None,
+    by: str = "hermes",
+) -> tuple[ReviewRequest, ReviewDecision, str, bool]:
+    """Validate and atomically record a native-compatible review decision.
+
+    Returns ``(request, decision, delivery_state, newly_decided)``.
+    Does not delete pending files or acknowledge delivery.
+    """
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{12}", nonce):
+        raise ReviewNotFoundError("Invalid review nonce.")
+    if decision not in ("approve", "request-changes"):
+        raise HandshakeError(f"Invalid decision {decision!r}; expected 'approve' or 'request-changes'.")
+
+    def _decide(state: dict[str, Any], state_path: Path) -> tuple[ReviewRequest, ReviewDecision, str, bool]:
+        entry = state["reviews"].get(nonce)
+        if not isinstance(entry, dict) or not isinstance(entry.get("request"), dict):
+            raise ReviewNotFoundError(f"Review {nonce!r} was not found.")
+
+        status = str(entry.get("status") or "pending")
+        if status in ("withdrawn", "superseded"):
+            raise ReviewInactiveError(f"Review {nonce!r} is {status} and can no longer be decided.")
+
+        req = ReviewRequest.from_dict(entry["request"])
+
+        expected_profile = req.profile or current_profile_name()
+        if profile is not None:
+            clean_profile = profile.strip()
+            if clean_profile != expected_profile:
+                raise ReviewValidationError(
+                    "profile_mismatch",
+                    f"Review {nonce} belongs to profile {expected_profile!r}, not {clean_profile!r}.",
+                )
+
+        if session_id is not None and req.session_id is not None and session_id != req.session_id:
+            raise ReviewValidationError(
+                "session_mismatch",
+                f"Review {nonce} belongs to session {req.session_id!r}, not {session_id!r}.",
+            )
+
+        if path is not None:
+            resolved_input = resolve_guarded_path(path, write=False)
+            if str(resolved_input) != str(req.canonical_path):
+                raise ReviewValidationError(
+                    "path_mismatch",
+                    f"Review {nonce} targets {req.canonical_path}, not {resolved_input}.",
+                )
+
+        if status in ("decided", "acknowledged"):
+            dec_data = entry.get("decision")
+            if not isinstance(dec_data, dict):
+                raise HandshakeError(f"Review {nonce} is {status} but missing decision payload.")
+            existing_dec = ReviewDecision.from_dict(dec_data)
+            if existing_dec.verdict != decision:
+                raise VerdictConflictError(
+                    f"Review {nonce} was already decided as {existing_dec.verdict!r} and cannot switch to {decision!r}."
+                )
+            delivery_state = "acknowledged" if status == "acknowledged" else "decided"
+            return req, existing_dec, delivery_state, False
+
+        # Validate target file readability and parse notes before recording
+        all_notes = _read_target_notes(req)
+        if all_notes is None:
+            raise HandshakeError(f"Review target '{req.target}' is unreadable or failed safety checks.")
+
+        # Respect native <nonce>.decision.json if already written concurrently
+        existing_native = _read_decision_file(req.decision_file)
+        if existing_native is not None:
+            native_verdict = str(existing_native["decision"])
+            if native_verdict != decision:
+                raise VerdictConflictError(
+                    f"Review {nonce} was already decided natively as {native_verdict!r} and cannot switch to {decision!r}."
+                )
+            decided_at = str(existing_native.get("at") or _utc_now_iso())
+        else:
+            decided_at = _utc_now_iso()
+            _atomic_write_json(
+                req.decision_file,
+                {
+                    "decision": decision,
+                    "at": decided_at,
+                    "by": by,
+                },
+            )
+
+        approved = decision == "approve"
+        result = ReviewDecision(
+            approved=approved,
+            verdict=decision,
+            decision={"body": "", "by": by},
+            notes=_feedback_notes(all_notes),
+            decided_at=decided_at,
+            source="decision_file",
+            nonce=req.nonce,
+            target=req.target,
+            ephemeral=req.ephemeral,
+        )
+        entry["status"] = "decided"
+        entry["decision"] = result.to_dict()
+        entry["decided_at"] = decided_at
+        _atomic_write_json(state_path, state)
+        return req, result, "decided", True
+
+    return _with_state_lock(_decide)
+
+
+def poll_pending_reviews() -> list[tuple[ReviewRequest, ReviewDecision]]:
+    """Check all pending reviews for native ``.decision.json`` or in-file verdict notes.
+
+    Returns only reviews that transitioned ``pending -> decided`` during this call.
+    """
+    pending_reqs = [req for req, dec in recover_reviews(include_decided=False) if dec is None]
+    newly_decided: list[tuple[ReviewRequest, ReviewDecision]] = []
+
+    for req in pending_reqs:
+        def _probe_and_transition(state: dict[str, Any], state_path: Path) -> ReviewDecision | None:
+            entry = state["reviews"].get(req.nonce)
+            if not isinstance(entry, dict) or entry.get("status") != "pending":
+                return None
+            result = _probe_decision_unlocked(req, check_source=True)
+            if result is None:
+                return None
+            entry["status"] = "decided"
+            entry["decision"] = result.to_dict()
+            entry["decided_at"] = result.decided_at
+            _atomic_write_json(state_path, state)
+            return result
+
+        try:
+            dec = _with_state_lock(_probe_and_transition)
+        except (HandshakeError, SafetyError, OSError):
+            continue
+        if dec is not None:
+            newly_decided.append((req, dec))
+
+    return newly_decided

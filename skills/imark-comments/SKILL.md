@@ -36,7 +36,7 @@ Reviewer feedback here.
 In Hermes Desktop, you can place an inline Imark card on its own line in a response using the directive syntax:
 
 ```markdown
-::imark{file="PLAN.md"}
+::imark{file="/abs/path/to/PLAN.md"}
 ```
 
-Use `::imark{file="..."}` when delivering or referencing a Markdown plan, spec, or document so the user can open it directly from the chat stream.
+Use `::imark{file="..."}` with an absolute or `~/` path when delivering or referencing a Markdown plan, spec, or document so the user can open it directly from the chat stream.

@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -109,6 +110,7 @@ _HARNESS_HTML = """<!doctype html>
       __emitEvent,
       __setProfile,
       __setFocusedProfile,
+      __setFocusedSession,
       __setPaneVisible,
       __setEpoch,
     } from '/harness/sdk.js';
@@ -119,6 +121,29 @@ _HARNESS_HTML = """<!doctype html>
     const activeDomListeners = new Set();
     const eventListeners = new Map();
     const storageMap = new Map();
+    const STORAGE_PREFIX = 'imark-harness-storage:';
+    const loadStored = (k, d) => {
+      if (storageMap.has(k)) return storageMap.get(k);
+      try {
+        const raw = window.sessionStorage.getItem(STORAGE_PREFIX + k);
+        if (raw !== null) {
+          const parsed = JSON.parse(raw);
+          storageMap.set(k, parsed);
+          return parsed;
+        }
+      } catch {}
+      return d;
+    };
+    const saveStored = (k, v) => {
+      storageMap.set(k, v);
+      try {
+        if (v === null || v === undefined) {
+          window.sessionStorage.removeItem(STORAGE_PREFIX + k);
+        } else {
+          window.sessionStorage.setItem(STORAGE_PREFIX + k, JSON.stringify(v));
+        }
+      } catch {}
+    };
 
     const ctx = {
       register(entry) {
@@ -176,8 +201,8 @@ _HARNESS_HTML = """<!doctype html>
         writeClipboard: async (txt) => { window.__clipboard = txt; return true; },
       },
       storage: {
-        get: (k, d) => (storageMap.has(k) ? storageMap.get(k) : d),
-        set: (k, v) => storageMap.set(k, v),
+        get: (k, d) => loadStored(k, d),
+        set: (k, v) => saveStored(k, v),
       },
     };
 
@@ -199,6 +224,7 @@ _HARNESS_HTML = """<!doctype html>
     };
     window.__setProfile = __setProfile;
     window.__setFocusedProfile = __setFocusedProfile;
+    window.__setFocusedSession = __setFocusedSession;
     window.__setPaneVisible = __setPaneVisible;
     window.__setEpoch = __setEpoch;
     window.__unmountRoot = __unmountRoot;
@@ -220,7 +246,41 @@ _HARNESS_HTML = """<!doctype html>
 
     plugin.register(ctx);
     window.__registrations = registrations;
-    __mountRoot(document.getElementById('root'), registrations[0].render);
+    let currentDirectiveAttrs = null;
+    const paneReg = registrations.find((r) => r.area === 'panes');
+    const statusReg = registrations.find((r) => r.area === 'statusbar.right');
+    const dirReg = registrations.find((r) => r.area === 'transcript.directives');
+    const renderHarnessRoot = () => ({
+      type: 'div',
+      props: {
+        style: { display: 'flex', flexDirection: 'column', height: '100%' },
+        children: [
+          { type: 'div', props: { style: { flex: 1, minHeight: 0 }, children: paneReg.render() } },
+          currentDirectiveAttrs !== null && dirReg
+            ? {
+                type: 'div',
+                props: {
+                  id: 'directive-slot',
+                  children: dirReg.data.render({ attrs: currentDirectiveAttrs, sessionId: 'sess-1', streaming: false }),
+                },
+              }
+            : null,
+          statusReg
+            ? { type: 'div', props: { id: 'statusbar-slot', children: statusReg.render() } }
+            : null,
+        ],
+      },
+    });
+    window.__mountDirective = (attrs) => {
+      currentDirectiveAttrs = attrs;
+      __mountRoot(document.getElementById('root'), renderHarnessRoot);
+    };
+    window.__runPalette = (cmdId) => {
+      const item = registrations.find((r) => r.area === 'palette' && r.data && r.data.id === cmdId);
+      if (!item) throw new Error('Unknown palette command: ' + cmdId);
+      return item.data.run();
+    };
+    __mountRoot(document.getElementById('root'), renderHarnessRoot);
     window.__harnessReady = true;
   </script>
 </body>
@@ -474,6 +534,9 @@ import { __mount, __unmount, useEffect, useState } from 'react';
 import { jsx } from 'react/jsx-runtime';
 
 export const PANES_AREA = 'panes';
+export const PALETTE_AREA = 'palette';
+export const TRANSCRIPT_DIRECTIVE_AREA = 'transcript.directives';
+export const STATUSBAR_AREAS = { left: 'statusbar.left', right: 'statusbar.right' };
 
 function makeAtom(initial) {
   let val = initial;
@@ -487,13 +550,49 @@ function makeAtom(initial) {
 
 const profileAtom = makeAtom('default');
 const focusedProfileAtom = makeAtom('default');
+const focusedSessionAtom = makeAtom(null);
 const paneVisibleAtom = makeAtom(true);
 let activationEpoch = 1;
+
+window.__submittedPrompts = [];
+window.__revealedPanes = [];
+const __savedOpenSessions = (() => {
+  try {
+    const raw = window.sessionStorage.getItem('__imarkTestOpenSessions');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+})();
+window.__openSessions = new Set(
+  Array.isArray(__savedOpenSessions) ? __savedOpenSessions : ['sess-1', 'sess-2']
+);
+window.__submitBehavior = { mode: 'ok' }; // 'ok' | 'fail' | 'throw'
 
 export const host = {
   state: {
     profile: profileAtom,
     focusedSessionProfile: focusedProfileAtom,
+    focusedSessionId: focusedSessionAtom,
+  },
+  composer: {
+    submit: (sessionId, text) => {
+      if (window.__submitBehavior.mode === 'throw') {
+        throw new Error('Simulated composer submit error');
+      }
+      if (window.__submitBehavior.mode === 'fail') {
+        return false;
+      }
+      if (sessionId !== null && !window.__openSessions.has(sessionId)) {
+        return false;
+      }
+      window.__submittedPrompts.push({ sessionId, text });
+      return true;
+    },
+  },
+  revealPane: (paneId) => {
+    window.__revealedPanes.push(paneId);
+    paneVisibleAtom.set(true);
   },
   paneVisibility: (id) => (id === 'imark:reader' ? paneVisibleAtom : true),
 };
@@ -563,6 +662,10 @@ export function __setProfile(p) {
 
 export function __setFocusedProfile(p) {
   focusedProfileAtom.set(p);
+}
+
+export function __setFocusedSession(sid) {
+  focusedSessionAtom.set(sid);
 }
 
 export function __setPaneVisible(v) {
@@ -685,6 +788,8 @@ class DesktopIntegrationTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        if hasattr(cls.api_mod, "stop_review_watcher"):
+            cls.api_mod.stop_review_watcher()
         cls.server.shutdown()
         cls.server.server_close()
         cls.mod_patcher.stop()
@@ -694,6 +799,9 @@ class DesktopIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         type(self).health_override = {"ok": True, "platform": "darwin", "appAvailable": False}
         self.blocked_reads.clear()
+        reviews_json = self.hermes_home / "plugin-data" / "imark" / "reviews.json"
+        if reviews_json.exists():
+            reviews_json.unlink()
 
     def _open_doc(self, page, doc_path: Path) -> None:
         page.locator('input[aria-label="Markdown file path"]').fill(str(doc_path))
@@ -1174,6 +1282,453 @@ class DesktopIntegrationTests(unittest.TestCase):
             page.get_by_role("button", name="Eye reader mode").click()
             page.wait_for_timeout(300)
             self.assertIn("External edit after epoch bump.", frame.locator("#content").inner_text())
+
+            self.assertEqual(console_errors, [], f"Unexpected page errors: {console_errors}")
+            browser.close()
+
+    def test_async_review_decision_buttons_parallel_sessions_and_duplicate_events(self) -> None:
+        from core.comments import format_note
+        from core.handshake import request_review
+
+        doc_approve = self.tmp / "async_approve.md"
+        doc_approve.write_text("# Async Approve\n\nReady to ship.\n", encoding="utf-8")
+        req_approve = request_review(doc_approve, session_id="sess-1", profile="default", delivery_mode="async")
+
+        doc_send_back = self.tmp / "async_sendback.md"
+        orphan_note = format_note(
+            quote="missing anchor",
+            body="Orphan note body",
+            author="reviewer",
+            date="2026-11-26T12:00:00Z",
+        )
+        doc_send_back.write_text("# Async Send Back\n\nNeeds work.\n\n" + orphan_note + "\n", encoding="utf-8")
+        req_send_back = request_review(doc_send_back, session_id="sess-1", profile="default", delivery_mode="async")
+
+        doc_app = self.tmp / "async_app.md"
+        doc_app.write_text("# App Decision\n\nBody.\n", encoding="utf-8")
+        req_app = request_review(doc_app, session_id="sess-1", profile="default", delivery_mode="async")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            console_errors: list[str] = []
+            page.on("pageerror", lambda err: console_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{self.port}/harness.html", wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__harnessReady === true", timeout=10000)
+
+            # Focus a DIFFERENT parallel chat session ('sess-2') while review belongs to 'sess-1'
+            page.evaluate("() => { window.__openSessions = new Set(['sess-1', 'sess-2']); window.__setFocusedSession?.('sess-2'); }")
+
+            # 1. Open approve doc -> Approve button visible -> click Approve -> routes to sess-1 and acks
+            self._open_doc(page, doc_approve)
+            approve_btn = page.get_by_test_id("imark-approve-btn")
+            self.assertTrue(approve_btn.is_visible())
+            approve_btn.click()
+            page.wait_for_function("() => window.__submittedPrompts.length === 1", timeout=5000)
+            submitted_1 = page.evaluate("() => window.__submittedPrompts[0]")
+            self.assertEqual(submitted_1["sessionId"], "sess-1")
+            self.assertIn("APPROVED", submitted_1["text"])
+            page.wait_for_timeout(150)
+            self.assertFalse(req_approve.pending_file.exists())
+            self.assertFalse(req_approve.decision_file.exists())
+
+            # 2. Open send-back doc -> click Send Back -> 6-step feedback with orphan warning routed to sess-1
+            self._open_doc(page, doc_send_back)
+            send_back_btn = page.get_by_test_id("imark-send-back-btn")
+            self.assertTrue(send_back_btn.is_visible())
+            send_back_btn.click()
+            page.wait_for_function("() => window.__submittedPrompts.length === 2", timeout=5000)
+            submitted_2 = page.evaluate("() => window.__submittedPrompts[1]")
+            self.assertEqual(submitted_2["sessionId"], "sess-1")
+            self.assertIn("THE REVIEWER DID NOT APPROVE THIS", submitted_2["text"])
+            self.assertIn("Orphan note body", submitted_2["text"])
+            self.assertIn("orphan", submitted_2["text"].lower())
+            page.wait_for_timeout(150)
+            self.assertFalse(req_send_back.pending_file.exists())
+
+            # 3. Wrong profile review.decided event is ignored; duplicate notifications submit once
+            page.evaluate(
+                """() => {
+                    window.__emitPluginEvent('plugin.imark.review.decided', {
+                        nonce: 'deadbeef1234',
+                        profile: 'other-profile',
+                        sessionId: 'sess-1',
+                        formattedPrompt: 'SHOULD_NOT_SEND',
+                        deliveryState: 'decided'
+                    });
+                }"""
+            )
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 2)
+
+            # Simulated Imark.app writes .decision.json; backend /review/pending detects and emits
+            req_app.decision_file.write_text(
+                json.dumps({"decision": "approve", "at": "2026-11-26T12:15:00Z"}),
+                encoding="utf-8",
+            )
+            pending_res = page.evaluate("async () => (await fetch('/api/plugins/imark/review/pending')).json()")
+            app_item = next(r for r in pending_res["reviews"] if r["nonce"] == req_app.nonce)
+            page.evaluate(
+                """(item) => {
+                    window.__emitPluginEvent('plugin.imark.review.decided', item);
+                    window.__emitPluginEvent('plugin.imark.review.decided', item);
+                }""",
+                app_item,
+            )
+            page.wait_for_function("() => window.__submittedPrompts.length === 3", timeout=5000)
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 3)
+            self.assertFalse(req_app.pending_file.exists())
+
+            self.assertEqual(console_errors, [], f"Unexpected page errors: {console_errors}")
+            browser.close()
+
+    def test_submit_failure_retry_ack_ambiguity_reload_and_directive_palette_statusbar(self) -> None:
+        from core.handshake import request_review
+
+        doc = self.tmp / "retry_ambig.md"
+        doc.write_text("# Retry And Ambiguity\n\nLine two.\n\nLine three.\n", encoding="utf-8")
+        req1 = request_review(doc, session_id="sess-closed", profile="default", delivery_mode="async")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            console_errors: list[str] = []
+            page.on("pageerror", lambda err: console_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{self.port}/harness.html", wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__harnessReady === true", timeout=10000)
+
+            # Statusbar initially idle
+            statusbar = page.get_by_test_id("imark-statusbar")
+            self.assertTrue(statusbar.is_visible())
+
+            # 1. Submit failure when target session 'sess-closed' is not open -> preserves pending + shows Retry
+            self._open_doc(page, doc)
+            self.assertIn("Review pending", statusbar.inner_text())
+            page.get_by_test_id("imark-approve-btn").click()
+            banner = page.get_by_test_id("imark-delivery-banner")
+            banner.wait_for(state="visible", timeout=5000)
+            self.assertIn("sess-closed", banner.inner_text())
+            self.assertIn("Retry delivery", statusbar.inner_text())
+            self.assertTrue(req1.pending_file.exists())
+            self.assertTrue(req1.decision_file.exists())
+
+            # Open 'sess-closed' and click Retry -> submits and acknowledges
+            page.evaluate("() => { window.__openSessions.add('sess-closed'); }")
+            page.get_by_test_id("imark-delivery-retry-btn").click()
+            page.wait_for_function("() => window.__submittedPrompts.length === 1", timeout=5000)
+            page.wait_for_timeout(200)
+            self.assertFalse(req1.pending_file.exists())
+
+            # 2. Ack failure -> ambiguous state persists across reload WITHOUT auto-resubmit
+            req2 = request_review(doc, session_id="sess-1", profile="default", delivery_mode="async")
+            page.route(
+                "**/api/plugins/imark/review/acknowledge",
+                lambda route: route.fulfill(
+                    status=500,
+                    content_type="application/json",
+                    body=json.dumps({"ok": False, "error": "ack_down", "message": "Simulated ack 500"}),
+                ),
+            )
+            self._open_doc(page, doc)
+            page.get_by_test_id("imark-approve-btn").click()
+            page.get_by_test_id("imark-delivery-ack-btn").wait_for(state="visible", timeout=5000)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 2)
+
+            # Reload page: /review/pending recovers decided review, MUST NOT auto-resubmit!
+            page.unroute("**/api/plugins/imark/review/acknowledge")
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__harnessReady === true", timeout=10000)
+            page.get_by_test_id("imark-delivery-ack-btn").wait_for(state="visible", timeout=5000)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 0)
+
+            # Click Acknowledge Only -> clears pending without double-submitting
+            page.get_by_test_id("imark-delivery-ack-btn").click()
+            page.wait_for_timeout(250)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 0)
+            self.assertFalse(req2.pending_file.exists())
+
+            # 3. Directive card (invalid renders nothing; valid opens reader & mocked /app/open)
+            page.evaluate("() => window.__mountDirective({ file: '../escape.md' })")
+            page.wait_for_timeout(100)
+            self.assertEqual(page.get_by_test_id("imark-directive-card").count(), 0)
+
+            doc_dir = self.tmp / "directive_target.md"
+            doc_dir.write_text("# Directive Doc\n\nParagraph.\n", encoding="utf-8")
+            page.evaluate(
+                "(file) => window.__mountDirective({ file, line: '2', title: 'Spec Card' })",
+                str(doc_dir),
+            )
+            card = page.get_by_test_id("imark-directive-card")
+            self.assertTrue(card.is_visible())
+            self.assertIn("Spec Card", card.inner_text())
+
+            page.route(
+                "**/api/plugins/imark/app/open",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True, "opened": True, "target": "app"}),
+                ),
+            )
+            page.get_by_test_id("imark-directive-open-app").click()
+            page.get_by_test_id("imark-directive-open-reader").click()
+            frame = page.frame_locator("iframe[sandbox='allow-scripts']")
+            frame.locator("#content h1", has_text="Directive Doc").wait_for(state="visible", timeout=10000)
+            self.assertIn("Directive Doc", frame.locator("#content h1").inner_text())
+
+            # 4. Palette command + Statusbar click reveal pane
+            before_reveals = page.evaluate("() => window.__revealedPanes.length")
+            page.evaluate("() => window.__runPalette('imark.openReader')")
+            page.get_by_test_id("imark-statusbar").click()
+            after_reveals = page.evaluate("() => window.__revealedPanes.length")
+            self.assertGreaterEqual(after_reveals, before_reveals + 2)
+
+            self.assertEqual(console_errors, [], f"Unexpected page errors: {console_errors}")
+            browser.close()
+
+    def test_delivery_safety_null_session_tool_mode_reconcile_dismiss_and_already_decided(self) -> None:
+        from core.handshake import acknowledge_decision, consume_decision, request_review
+
+        # 1. Null session_id must NEVER submit to focused chat; shows banner without Retry
+        doc_null = self.tmp / "null_session.md"
+        doc_null.write_text("# Null Session\n\nBody.\n", encoding="utf-8")
+        req_null = request_review(doc_null, session_id=None, profile="default", delivery_mode="async")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            console_errors: list[str] = []
+            page.on("pageerror", lambda err: console_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{self.port}/harness.html", wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__harnessReady === true", timeout=10000)
+            page.evaluate("() => { window.__openSessions = new Set(['desk-focused']); window.__setFocusedSession?.('desk-focused'); }")
+
+            self._open_doc(page, doc_null)
+            page.get_by_test_id("imark-approve-btn").click()
+            banner = page.get_by_test_id("imark-delivery-banner")
+            banner.wait_for(state="visible", timeout=5000)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 0)
+            self.assertEqual(page.get_by_test_id("imark-delivery-retry-btn").count(), 0)
+            self.assertTrue(page.get_by_test_id("imark-delivery-copy-btn").is_visible())
+            self.assertTrue(page.get_by_test_id("imark-delivery-ack-btn").is_visible())
+            self.assertTrue(page.get_by_test_id("imark-delivery-dismiss-btn").is_visible())
+            page.get_by_test_id("imark-delivery-ack-btn").click()
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 0)
+            self.assertFalse(req_null.pending_file.exists())
+
+            # 2. Blocking / tool delivery_mode must NEVER auto-submit or show Retry banner
+            doc_tool = self.tmp / "tool_mode.md"
+            doc_tool.write_text("# Tool Mode\n\nBody.\n", encoding="utf-8")
+            req_tool = request_review(doc_tool, session_id="desk-focused", profile="default", delivery_mode="tool")
+            self._open_doc(page, doc_tool)
+            page.get_by_test_id("imark-approve-btn").click()
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 0)
+            self.assertEqual(page.get_by_test_id("imark-delivery-banner").count(), 0)
+            dec_tool = consume_decision(req_tool)
+            self.assertIsNotNone(dec_tool)
+            assert dec_tool is not None
+            self.assertTrue(dec_tool.approved)
+            self.assertTrue(acknowledge_decision(req_tool))
+
+            # 3. Stale submit_failed reconciles when server acknowledges, and Retry refuses
+            doc_stale = self.tmp / "stale_failed.md"
+            doc_stale.write_text("# Stale Failed\n\nBody.\n", encoding="utf-8")
+            req_stale = request_review(doc_stale, session_id="sess-closed-2", profile="default", delivery_mode="async")
+            self._open_doc(page, doc_stale)
+            page.get_by_test_id("imark-approve-btn").click()
+            banner.wait_for(state="visible", timeout=5000)
+            self.assertTrue(page.get_by_test_id("imark-delivery-dismiss-btn").is_visible())
+
+            # External tool/process consumes and acknowledges on server, then user opens chat & clicks Retry
+            dec_stale = consume_decision(req_stale)
+            self.assertIsNotNone(dec_stale)
+            self.assertTrue(acknowledge_decision(req_stale))
+            page.evaluate("() => { window.__openSessions.add('sess-closed-2'); }")
+            page.get_by_test_id("imark-delivery-retry-btn").click()
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 0)
+            self.assertEqual(page.get_by_test_id("imark-delivery-banner").count(), 0)
+
+            # 4. submit_failed Dismiss button hides banner without submitting
+            doc_dismiss = self.tmp / "dismiss_failed.md"
+            doc_dismiss.write_text("# Dismiss Failed\n\nBody.\n", encoding="utf-8")
+            req_dismiss = request_review(doc_dismiss, session_id="sess-closed-3", profile="default", delivery_mode="async")
+            self._open_doc(page, doc_dismiss)
+            page.get_by_test_id("imark-approve-btn").click()
+            banner.wait_for(state="visible", timeout=5000)
+            page.get_by_test_id("imark-delivery-dismiss-btn").click()
+            page.wait_for_timeout(150)
+            self.assertEqual(page.get_by_test_id("imark-delivery-banner").count(), 0)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 0)
+            self.assertTrue(req_dismiss.pending_file.exists())
+            self.assertIsNotNone(consume_decision(req_dismiss))
+            self.assertTrue(acknowledge_decision(req_dismiss))
+
+            # 5. Repeated decide (alreadyDecided: true) on a second runtime/page must NOT auto-submit
+            doc_twice2 = self.tmp / "decide_twice2.md"
+            doc_twice2.write_text("# Decide Twice 2\n\nBody.\n", encoding="utf-8")
+            req_twice2 = request_review(doc_twice2, session_id="sess-twice", profile="default", delivery_mode="async")
+
+            page2 = browser.new_page()
+            page2.on("pageerror", lambda err: console_errors.append(str(err)))
+            page2.goto(f"http://127.0.0.1:{self.port}/harness.html", wait_until="domcontentloaded")
+            page2.wait_for_function("() => window.__harnessReady === true", timeout=10000)
+            page2.evaluate("() => { window.__openSessions = new Set(['sess-twice']); }")
+            self._open_doc(page2, doc_twice2)
+            page2.get_by_test_id("imark-approve-btn").wait_for(state="visible", timeout=5000)
+
+            # Decide externally via API first (returns alreadyDecided: false)
+            decide_res = page2.evaluate(
+                """async (nonce) => {
+                    const r = await fetch('/api/plugins/imark/review/decide', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ nonce, decision: 'approve', sessionId: 'sess-twice', profile: 'default' })
+                    });
+                    return r.json();
+                }""",
+                req_twice2.nonce,
+            )
+            self.assertTrue(decide_res["ok"])
+            self.assertFalse(decide_res["alreadyDecided"])
+
+            # Now page2 clicks Approve while it still sees the review as pending -> server returns alreadyDecided:true -> NO auto-submit!
+            before_count = page2.evaluate("() => window.__submittedPrompts.length")
+            page2.get_by_test_id("imark-approve-btn").click()
+            page2.wait_for_timeout(250)
+            after_count = page2.evaluate("() => window.__submittedPrompts.length")
+            self.assertEqual(after_count, before_count, "alreadyDecided=true must not auto-submit")
+            self.assertTrue(
+                page2.get_by_test_id("imark-delivery-banner")
+                .filter(has_text="already decided")
+                .is_visible()
+            )
+            page2.close()
+            self.assertIsNotNone(consume_decision(req_twice2))
+            self.assertTrue(acknowledge_decision(req_twice2))
+
+            # 6. Auto-reconcile on poll (no click): external ack clears stale submit_failed banner
+            doc_poll_rec = self.tmp / "poll_reconcile.md"
+            doc_poll_rec.write_text("# Poll Reconcile\n\nBody.\n", encoding="utf-8")
+            req_poll_rec = request_review(
+                doc_poll_rec, session_id="sess-closed-poll", profile="default", delivery_mode="async"
+            )
+            self._open_doc(page, doc_poll_rec)
+            page.get_by_test_id("imark-approve-btn").click()
+            poll_banner = page.get_by_test_id("imark-delivery-banner").filter(has_text="sess-closed-poll")
+            poll_banner.wait_for(state="visible", timeout=5000)
+            dec_poll = consume_decision(req_poll_rec)
+            self.assertIsNotNone(dec_poll)
+            self.assertTrue(acknowledge_decision(req_poll_rec))
+            poll_banner.wait_for(state="detached", timeout=8000)
+
+            # 7. Ack fails -> Dismiss -> reload with same storage -> banner returns, NO second submit
+            doc_ambig = self.tmp / "ambig_dismiss_reload.md"
+            doc_ambig.write_text("# Ambig Dismiss\n\nBody.\n", encoding="utf-8")
+            req_ambig = request_review(
+                doc_ambig, session_id="desk-focused", profile="default", delivery_mode="async"
+            )
+            page.route(
+                "**/api/plugins/imark/review/acknowledge",
+                lambda route: route.fulfill(
+                    status=500,
+                    content_type="application/json",
+                    body=json.dumps({"ok": False, "error": "ack_down", "message": "Simulated ack 500"}),
+                ),
+            )
+            self._open_doc(page, doc_ambig)
+            page.get_by_test_id("imark-approve-btn").click()
+            banner.wait_for(state="visible", timeout=5000)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 1)
+            page.get_by_test_id("imark-delivery-dismiss-btn").click()
+            page.wait_for_timeout(150)
+            self.assertEqual(page.get_by_test_id("imark-delivery-banner").count(), 0)
+
+            page.unroute("**/api/plugins/imark/review/acknowledge")
+            page.evaluate(
+                "() => { window.sessionStorage.setItem('__imarkTestOpenSessions', JSON.stringify(['desk-focused'])); }"
+            )
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__harnessReady === true", timeout=10000)
+            banner.wait_for(state="visible", timeout=5000)
+            page.wait_for_timeout(5300)
+            self.assertEqual(
+                page.evaluate("() => window.__submittedPrompts.length"),
+                0,
+                "Dismissed ambiguous delivery must not auto-resubmit after reload",
+            )
+            banner_text = banner.inner_text()
+            self.assertIn("previously dismissed or may have already been submitted", banner_text)
+            self.assertNotIn("could not deliver", banner_text.lower())
+            page.get_by_test_id("imark-delivery-ack-btn").wait_for(state="visible", timeout=5000)
+            page.get_by_test_id("imark-delivery-ack-btn").click()
+            ack_deadline = time.monotonic() + 3.0
+            while req_ambig.pending_file.exists() and time.monotonic() < ack_deadline:
+                page.wait_for_timeout(50)
+            self.assertFalse(req_ambig.pending_file.exists())
+            page.evaluate("() => { window.sessionStorage.removeItem('__imarkTestOpenSessions'); }")
+
+            # 8. Wait deadline expiry: expired Desktop 'tool' -> 1 submit; live Desktop 'tool' -> 0; expired CLI 'tool' -> 0
+            page.evaluate("() => { window.__openSessions = new Set(['desk-focused', 'sess-exp-desk', 'sess-live-desk', 'sess-exp-cli']); }")
+            now_ts = time.time()
+
+            doc_exp_desk = self.tmp / "expired_desktop_tool.md"
+            doc_exp_desk.write_text("# Expired Desktop Tool\n\nBody.\n", encoding="utf-8")
+            req_exp_desk = request_review(
+                doc_exp_desk,
+                session_id="sess-exp-desk",
+                profile="default",
+                delivery_mode="tool",
+                surface="desktop",
+                wait_deadline=now_ts - 10.0,
+            )
+            self._open_doc(page, doc_exp_desk)
+            page.get_by_test_id("imark-approve-btn").click()
+            page.wait_for_function("() => window.__submittedPrompts.length === 1", timeout=5000)
+            exp_deadline = time.monotonic() + 3.0
+            while req_exp_desk.pending_file.exists() and time.monotonic() < exp_deadline:
+                page.wait_for_timeout(50)
+            self.assertFalse(req_exp_desk.pending_file.exists())
+
+            doc_live_desk = self.tmp / "live_desktop_tool.md"
+            doc_live_desk.write_text("# Live Desktop Tool\n\nBody.\n", encoding="utf-8")
+            req_live_desk = request_review(
+                doc_live_desk,
+                session_id="sess-live-desk",
+                profile="default",
+                delivery_mode="tool",
+                surface="desktop",
+                wait_deadline=now_ts + 120.0,
+            )
+            self._open_doc(page, doc_live_desk)
+            page.get_by_test_id("imark-approve-btn").click()
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 1)
+            self.assertIsNotNone(consume_decision(req_live_desk))
+            self.assertTrue(acknowledge_decision(req_live_desk))
+
+            doc_exp_cli = self.tmp / "expired_cli_tool.md"
+            doc_exp_cli.write_text("# Expired CLI Tool\n\nBody.\n", encoding="utf-8")
+            req_exp_cli = request_review(
+                doc_exp_cli,
+                session_id="sess-exp-cli",
+                profile="default",
+                delivery_mode="tool",
+                surface="cli",
+                wait_deadline=now_ts - 10.0,
+            )
+            self._open_doc(page, doc_exp_cli)
+            page.get_by_test_id("imark-approve-btn").click()
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__submittedPrompts.length"), 1)
+            self.assertIsNotNone(consume_decision(req_exp_cli))
+            self.assertTrue(acknowledge_decision(req_exp_cli))
 
             self.assertEqual(console_errors, [], f"Unexpected page errors: {console_errors}")
             browser.close()

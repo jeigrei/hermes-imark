@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,6 +26,44 @@ except ImportError as exc:
     raise unittest.SkipTest(f"fastapi not available: {exc}")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+_GUARD_PATCHES: list[Any] = []
+
+
+def _guarded_subprocess_call(orig: Any, fn_name: str) -> Any:
+    def _wrapper(*args: Any, **kwargs: Any) -> Any:
+        cmd = args[0] if args else kwargs.get("args")
+        head = ""
+        if isinstance(cmd, (list, tuple)) and cmd:
+            head = os.path.basename(str(cmd[0]))
+        elif isinstance(cmd, str):
+            head = os.path.basename(cmd.split()[0]) if cmd.strip() else ""
+        if head in {"open", "osascript"}:
+            raise AssertionError(f"Unmocked {fn_name} invocation of {cmd!r} in headless test")
+        return orig(*args, **kwargs)
+
+    return _wrapper
+
+
+def setUpModule() -> None:
+    p_run = patch(
+        "subprocess.run",
+        side_effect=_guarded_subprocess_call(_ORIG_SUBPROCESS_RUN, "subprocess.run"),
+    )
+    p_popen = patch(
+        "subprocess.Popen",
+        side_effect=_guarded_subprocess_call(_ORIG_SUBPROCESS_POPEN, "subprocess.Popen"),
+    )
+    p_run.start()
+    p_popen.start()
+    _GUARD_PATCHES.extend([p_run, p_popen])
+
+
+def tearDownModule() -> None:
+    while _GUARD_PATCHES:
+        _GUARD_PATCHES.pop().stop()
 
 
 def _make_mock_file_safety(
@@ -131,6 +170,8 @@ class PluginApiTests(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self) -> None:
+        if hasattr(self.api_mod, "stop_review_watcher"):
+            self.api_mod.stop_review_watcher()
         self.api_mod._comments_mod._UNDO_STACKS.clear()
         sys.modules.pop("hermes_dashboard_plugin_imark", None)
         self.mod_patcher.stop()
@@ -191,8 +232,8 @@ class PluginApiTests(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.json(), {"ok": True, "platform": "darwin", "appAvailable": False})
 
-        fake_decide = self.client.post("/api/plugins/imark/review/decide", json={})
-        self.assertEqual(fake_decide.status_code, 404)
+        fake_route = self.client.post("/api/plugins/imark/unrelated/route", json={})
+        self.assertEqual(fake_route.status_code, 404)
 
     def test_renderer_shell_absent_and_present(self) -> None:
         absent_primary = self.tmp / "absent-dashboard" / "renderer-shell.html"
@@ -1038,3 +1079,145 @@ class PluginApiTests(unittest.TestCase):
             json={"path": str(doc), "text": "# Updated\n", "stamp": bad_stamp},
         )
         self.assertEqual(bad_save.status_code, 400)
+
+    def test_review_decide_acknowledge_validation_and_pending_recovery(self) -> None:
+        from core.handshake import request_review
+
+        doc = self._write_doc("review_api.md", "# Plan\n\nAlpha paragraph.\n")
+        other = self._write_doc("other_api.md", "# Other\n")
+        req = request_review(doc, session_id="sess-1", profile="default")
+
+        # Validation errors: unknown nonce, wrong profile, wrong session, wrong path
+        self.assertEqual(
+            self.client.post(
+                "/api/plugins/imark/review/decide",
+                json={"nonce": "000000000000", "decision": "approve"},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/plugins/imark/review/decide",
+                json={"nonce": req.nonce, "decision": "approve", "profile": "wrong-prof"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/plugins/imark/review/decide",
+                json={"nonce": req.nonce, "decision": "approve", "sessionId": "sess-other"},
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/plugins/imark/review/decide",
+                json={"nonce": req.nonce, "decision": "approve", "path": str(other)},
+            ).status_code,
+            409,
+        )
+        # Cannot acknowledge before decided
+        self.assertEqual(
+            self.client.post(
+                "/api/plugins/imark/review/acknowledge",
+                json={"nonce": req.nonce},
+            ).status_code,
+            409,
+        )
+
+        # Decide via POST /review/decide
+        events: list[tuple[str, str, dict[str, object]]] = []
+        mock_events = types.ModuleType("hermes_cli.plugin_events")
+        mock_events.broadcast_plugin_event = lambda pid, ev, payload=None: events.append((pid, ev, payload or {}))  # type: ignore[attr-defined]
+        hermes_cli_pkg = types.ModuleType("hermes_cli")
+        hermes_cli_pkg.plugin_events = mock_events  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"hermes_cli": hermes_cli_pkg, "hermes_cli.plugin_events": mock_events}):
+            res = self.client.post(
+                "/api/plugins/imark/review/decide",
+                json={
+                    "nonce": req.nonce,
+                    "decision": "request-changes",
+                    "sessionId": "sess-1",
+                    "path": str(doc),
+                    "profile": "default",
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["nonce"], req.nonce)
+            self.assertEqual(data["sessionId"], "sess-1")
+            self.assertEqual(data["deliveryState"], "decided")
+            self.assertIn("THE REVIEWER DID NOT APPROVE THIS", data["formattedPrompt"])
+            self.assertFalse(data["alreadyDecided"])
+            # Pending files preserved before acknowledge
+            self.assertTrue(req.pending_file.exists())
+            self.assertTrue(req.decision_file.exists())
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0][1], "review.decided")
+
+            # Repeated decision with same verdict is idempotent & does not re-broadcast
+            rep = self.client.post(
+                "/api/plugins/imark/review/decide",
+                json={"nonce": req.nonce, "decision": "request-changes"},
+            )
+            self.assertEqual(rep.status_code, 200)
+            self.assertTrue(rep.json()["alreadyDecided"])
+            self.assertEqual(len(events), 1)
+
+            # Switching verdict is rejected
+            conflict = self.client.post(
+                "/api/plugins/imark/review/decide",
+                json={"nonce": req.nonce, "decision": "approve"},
+            )
+            self.assertEqual(conflict.status_code, 409)
+            self.assertEqual(conflict.json()["error"], "verdict_conflict")
+
+        # Pending recovery returns unacknowledged decided review
+        pend = self.client.get("/api/plugins/imark/review/pending", params={"sessionId": "sess-1"})
+        self.assertEqual(pend.status_code, 200)
+        self.assertEqual(len(pend.json()["reviews"]), 1)
+        self.assertEqual(pend.json()["reviews"][0]["status"], "decided")
+
+        # Acknowledge cleans up files and clears pending
+        ack = self.client.post("/api/plugins/imark/review/acknowledge", json={"nonce": req.nonce})
+        self.assertEqual(ack.status_code, 200)
+        self.assertTrue(ack.json()["acknowledged"])
+        self.assertEqual(ack.json()["deliveryState"], "acknowledged")
+        self.assertFalse(req.pending_file.exists())
+        self.assertFalse(req.decision_file.exists())
+        self.assertEqual(self.client.get("/api/plugins/imark/review/pending").json()["reviews"], [])
+
+    def test_simulated_app_decision_detected_and_broadcast_via_pending_poll(self) -> None:
+        from core.handshake import request_review
+
+        doc = self._write_doc("app_decide.md", "# App Decide\n\nBody.\n")
+        req = request_review(doc, session_id="sess-app", profile="default")
+
+        # Simulate native Imark.app writing <nonce>.decision.json
+        req.decision_file.write_text(
+            json.dumps({"decision": "approve", "at": "2026-11-26T12:10:00Z"}),
+            encoding="utf-8",
+        )
+
+        events: list[tuple[str, str, dict[str, object]]] = []
+        mock_events = types.ModuleType("hermes_cli.plugin_events")
+        mock_events.broadcast_plugin_event = lambda pid, ev, payload=None: events.append((pid, ev, payload or {}))  # type: ignore[attr-defined]
+        hermes_cli_pkg = types.ModuleType("hermes_cli")
+        hermes_cli_pkg.plugin_events = mock_events  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"hermes_cli": hermes_cli_pkg, "hermes_cli.plugin_events": mock_events}):
+            res = self.client.get("/api/plugins/imark/review/pending")
+            self.assertEqual(res.status_code, 200)
+            reviews = res.json()["reviews"]
+            self.assertEqual(len(reviews), 1)
+            self.assertEqual(reviews[0]["nonce"], req.nonce)
+            self.assertEqual(reviews[0]["status"], "decided")
+            self.assertTrue(reviews[0]["approved"])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0][1], "review.decided")
+            self.assertEqual(events[0][2]["sessionId"], "sess-app")
+
+            # Duplicate poll does not re-broadcast
+            res2 = self.client.get("/api/plugins/imark/review/pending")
+            self.assertEqual(res2.status_code, 200)
+            self.assertEqual(len(events), 1)

@@ -5,9 +5,12 @@ import {
   EmptyState,
   ErrorState,
   Input,
+  PALETTE_AREA,
   PANES_AREA,
+  STATUSBAR_AREAS,
   SandboxedFrame,
   StatusDot,
+  TRANSCRIPT_DIRECTIVE_AREA,
   Textarea,
   gatewayActivationEpoch,
   host,
@@ -792,9 +795,743 @@ const STYLES = {
 // Module-level cache scoped by `${profile}::${path}` — cleared on dispose/register.
 const profileDocCache = new Map()
 
-export function ImarkPane({ ctx }) {
+export function validateImarkDirectiveAttrs(attrs) {
+  if (!isPlainObject(attrs)) return { ok: false, reason: 'invalid_attrs' }
+  const rawFile = attrs.file
+  if (typeof rawFile !== 'string') return { ok: false, reason: 'missing_file' }
+  const file = rawFile.trim()
+  if (!file || file.length > MAX_STRING_LEN) return { ok: false, reason: 'invalid_file_length' }
+  if (/[\x00-\x1f\x7f]/.test(file)) return { ok: false, reason: 'control_chars' }
+  if (file.startsWith('\\\\') || file.startsWith('//')) return { ok: false, reason: 'unsafe_unc' }
+  if (SCHEME_RE.test(file)) return { ok: false, reason: 'unsafe_scheme' }
+  const segments = file.replace(/\\/g, '/').split('/')
+  if (segments.includes('..')) return { ok: false, reason: 'path_traversal' }
+  if (!file.startsWith('/') && !file.startsWith('~/')) {
+    return { ok: false, reason: 'relative_path' }
+  }
+  if (!/\.(md|markdown)$/i.test(file)) return { ok: false, reason: 'invalid_extension' }
+
+  let line = null
+  if (attrs.line !== undefined && attrs.line !== null && attrs.line !== '') {
+    if (typeof attrs.line !== 'string' || !/^[1-9][0-9]{0,6}$/.test(attrs.line.trim())) {
+      return { ok: false, reason: 'invalid_line' }
+    }
+    line = Number.parseInt(attrs.line.trim(), 10)
+  }
+
+  let title = ''
+  if (attrs.title !== undefined && attrs.title !== null) {
+    if (typeof attrs.title !== 'string' || attrs.title.length > 256 || /[\x00-\x1f\x7f]/.test(attrs.title)) {
+      return { ok: false, reason: 'invalid_title' }
+    }
+    title = attrs.title.trim()
+  }
+
+  return { ok: true, file, line, title }
+}
+
+export function createImarkRuntime(ctx) {
+  const listeners = new Set()
+  const reviewsByNonce = new Map()
+  const deliveriesByNonce = new Map()
+  const dismissedNonces = new Set()
+  let pendingOpenDoc = null
+  let activeDocPath = ''
+  let activeDocCanonical = ''
+  let decidingNonce = null
+  let health = { ok: true, platform: '', appAvailable: false }
+  let disposed = false
+  let pollStop = null
+  const unsubs = []
+
+  const notify = () => {
+    for (const fn of [...listeners]) {
+      try {
+        fn()
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  const deliveryStorageKey = (nonce) => `pendingDelivery:${nonce}`
+
+  const getStoredDelivery = (nonce) => {
+    try {
+      const val = ctx?.storage?.get?.(deliveryStorageKey(nonce), null)
+      return isPlainObject(val) ? val : null
+    } catch {
+      return null
+    }
+  }
+
+  const setStoredDelivery = (nonce, value) => {
+    try {
+      ctx?.storage?.set?.(deliveryStorageKey(nonce), value)
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const getState = () => ({
+    reviews: [...reviewsByNonce.values()],
+    deliveries: [...deliveriesByNonce.entries()].map(([nonce, info]) => ({ nonce, ...info })),
+    decidingNonce,
+    pendingOpenDoc,
+    activeDocPath,
+    activeDocCanonical,
+    health,
+  })
+
+  const subscribe = (fn) => {
+    listeners.add(fn)
+    return () => listeners.delete(fn)
+  }
+
+  const setHealth = (nextHealth) => {
+    if (!isPlainObject(nextHealth)) return
+    health = {
+      ok: Boolean(nextHealth.ok),
+      platform: typeof nextHealth.platform === 'string' ? nextHealth.platform : '',
+      appAvailable: Boolean(nextHealth.appAvailable),
+    }
+    notify()
+  }
+
+  const setActiveDoc = (filePath, canonicalPath) => {
+    activeDocPath = typeof filePath === 'string' ? filePath : ''
+    activeDocCanonical = typeof canonicalPath === 'string' ? canonicalPath : ''
+    notify()
+  }
+
+  const consumePendingOpenDoc = () => {
+    const req = pendingOpenDoc
+    pendingOpenDoc = null
+    return req
+  }
+
+  const requestOpenDocument = (filePath, { line = null, reveal = true } = {}) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) return
+    pendingOpenDoc = {
+      path: filePath.trim(),
+      line: Number.isInteger(line) && line >= 1 ? line : null,
+    }
+    if (reveal) {
+      try {
+        host?.revealPane?.(`${PLUGIN_ID}:${PANE_ID}`)
+      } catch {
+        // Non-fatal
+      }
+    }
+    notify()
+  }
+
+  const getActiveReviewForDoc = (filePath, canonicalPath) => {
+    const canon = typeof canonicalPath === 'string' && canonicalPath ? canonicalPath : ''
+    const raw = typeof filePath === 'string' && filePath ? filePath : ''
+    if (!canon && !raw) return null
+    const all = [...reviewsByNonce.values()]
+    for (let i = all.length - 1; i >= 0; i--) {
+      const r = all[i]
+      if (canon && r.canonicalPath === canon) return r
+      if (raw && r.file === raw) return r
+    }
+    return null
+  }
+
+  const hasOutstandingDeliveries = () => {
+    for (const info of deliveriesByNonce.values()) {
+      if (
+        info.status === 'submitting' ||
+        info.status === 'submit_failed' ||
+        info.status === 'ambiguous' ||
+        info.status === 'missing_session'
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const dismissDelivery = (nonce) => {
+    if (typeof nonce !== 'string' || !nonce) return
+    dismissedNonces.add(nonce)
+    const existing = deliveriesByNonce.get(nonce)
+    const stored = getStoredDelivery(nonce)
+    const wasAmbiguous = stored?.status === 'ambiguous' || existing?.status === 'ambiguous'
+    setStoredDelivery(nonce, {
+      status: 'dismissed',
+      wasAmbiguous: Boolean(wasAmbiguous),
+      previousStatus: existing?.status || stored?.previousStatus || stored?.status || null,
+      at: Date.now(),
+    })
+    deliveriesByNonce.delete(nonce)
+    notify()
+  }
+
+  const acknowledgeOnly = async (nonce) => {
+    if (disposed || typeof ctx?.rest !== 'function') return false
+    const existing = deliveriesByNonce.get(nonce)
+    const review = reviewsByNonce.get(nonce)
+    const payload = existing?.payload || review || { nonce }
+    const targetSessionId =
+      typeof payload.sessionId === 'string' && payload.sessionId.trim()
+        ? payload.sessionId.trim()
+        : undefined
+    const targetProfile =
+      typeof payload.profile === 'string' && payload.profile.trim()
+        ? payload.profile.trim()
+        : getActiveProfileKey()
+    try {
+      await ctx.rest('/review/acknowledge', {
+        method: 'POST',
+        body: {
+          nonce,
+          sessionId: targetSessionId,
+          profile: targetProfile,
+        },
+      })
+      dismissedNonces.delete(nonce)
+      setStoredDelivery(nonce, null)
+      deliveriesByNonce.set(nonce, { status: 'acknowledged', error: null, payload })
+      reviewsByNonce.delete(nonce)
+      notify()
+      return true
+    } catch (err) {
+      const parsed = parseErrorPayload(err, 'Failed to acknowledge review delivery.')
+      deliveriesByNonce.set(nonce, {
+        status: 'ambiguous',
+        error: parsed.message,
+        payload,
+      })
+      notify()
+      return false
+    }
+  }
+
+  const attemptSubmitAndAck = async (payload, { userInitiated = false } = {}) => {
+    if (disposed || !payload || typeof payload.nonce !== 'string') return false
+    const nonce = payload.nonce
+    const currentProfile = getActiveProfileKey()
+    if (typeof payload.profile === 'string' && payload.profile.trim() && payload.profile.trim() !== currentProfile) {
+      return false
+    }
+
+    const deliveryMode = payload.deliveryMode || reviewsByNonce.get(nonce)?.deliveryMode || 'tool'
+    if (deliveryMode !== 'async') {
+      return false
+    }
+
+    if (!userInitiated && dismissedNonces.has(nonce)) {
+      return false
+    }
+
+    const currentDelivery = deliveriesByNonce.get(nonce)
+    if (!userInitiated && currentDelivery) {
+      if (
+        currentDelivery.status === 'submitting' ||
+        currentDelivery.status === 'submit_failed' ||
+        currentDelivery.status === 'ambiguous' ||
+        currentDelivery.status === 'missing_session' ||
+        currentDelivery.status === 'acknowledged'
+      ) {
+        return false
+      }
+    }
+
+    if (payload.deliveryState === 'acknowledged') {
+      setStoredDelivery(nonce, null)
+      deliveriesByNonce.set(nonce, { status: 'acknowledged', error: null, payload })
+      reviewsByNonce.delete(nonce)
+      notify()
+      return true
+    }
+
+    const targetSessionId =
+      typeof payload.sessionId === 'string' && payload.sessionId.trim()
+        ? payload.sessionId.trim()
+        : ''
+
+    if (!userInitiated) {
+      const stored = getStoredDelivery(nonce)
+      if (stored) {
+        if (!targetSessionId) {
+          deliveriesByNonce.set(nonce, {
+            status: 'missing_session',
+            error:
+              'Review has no target chat session ID; cannot auto-deliver without risking the wrong chat. Acknowledge or Dismiss once handled.',
+            payload,
+          })
+        } else {
+          deliveriesByNonce.set(nonce, {
+            status: 'ambiguous',
+            error:
+              stored.status === 'dismissed'
+                ? 'Review decision was previously dismissed or may have already been submitted before reload. Acknowledge if delivered, or click Retry Submit.'
+                : 'Review decision may have already been submitted before reload. Acknowledge if delivered, or click Retry Submit.',
+            payload,
+          })
+        }
+        notify()
+        return false
+      }
+    }
+
+    if (userInitiated && typeof ctx?.rest === 'function') {
+      try {
+        const pendingRes = await ctx.rest('/review/pending')
+        const serverItems = Array.isArray(pendingRes?.reviews) ? pendingRes.reviews : []
+        const serverItem = serverItems.find((r) => r && r.nonce === nonce)
+        if (!serverItem || serverItem.deliveryState === 'acknowledged' || serverItem.status !== 'decided') {
+          setStoredDelivery(nonce, null)
+          deliveriesByNonce.set(nonce, { status: 'acknowledged', error: null, payload })
+          reviewsByNonce.delete(nonce)
+          notify()
+          return false
+        }
+        if ((serverItem.deliveryMode || 'tool') !== 'async') {
+          setStoredDelivery(nonce, null)
+          deliveriesByNonce.delete(nonce)
+          notify()
+          return false
+        }
+      } catch {
+        deliveriesByNonce.set(nonce, {
+          status: 'ambiguous',
+          error: 'Unable to verify review state with server before retry.',
+          payload,
+        })
+        notify()
+        return false
+      }
+    }
+
+    if (!targetSessionId) {
+      deliveriesByNonce.set(nonce, {
+        status: 'missing_session',
+        error:
+          'Review has no target chat session ID; cannot auto-deliver without risking the wrong chat. Acknowledge or Dismiss once handled.',
+        payload,
+      })
+      notify()
+      return false
+    }
+
+    const promptText = typeof payload.formattedPrompt === 'string' ? payload.formattedPrompt : ''
+
+    deliveriesByNonce.set(nonce, { status: 'submitting', error: null, payload })
+    notify()
+
+    let sent = false
+    let submitThrew = false
+    try {
+      sent = Boolean(host?.composer?.submit?.(targetSessionId, promptText))
+    } catch (err) {
+      submitThrew = true
+      const msg = err && typeof err.message === 'string' ? err.message : 'Composer submit threw an error.'
+      setStoredDelivery(nonce, { status: 'ambiguous', at: Date.now() })
+      deliveriesByNonce.set(nonce, { status: 'ambiguous', error: msg, payload })
+      notify()
+      return false
+    }
+
+    if (!sent && !submitThrew) {
+      const msg = `Target chat session "${targetSessionId}" has no visible composer. Open that chat and click Retry.`
+      deliveriesByNonce.set(nonce, { status: 'submit_failed', error: msg, payload })
+      notify()
+      return false
+    }
+
+    // Mark ambiguous before network ack so a reload mid-ack never auto-resubmits.
+    setStoredDelivery(nonce, { status: 'ambiguous', at: Date.now() })
+    return acknowledgeOnly(nonce)
+  }
+
+  const refreshPendingReviews = async () => {
+    if (disposed || typeof ctx?.rest !== 'function') return
+    try {
+      const res = await ctx.rest('/review/pending')
+      if (disposed || !res || !Array.isArray(res.reviews)) return
+      const currentProfile = getActiveProfileKey()
+      const seen = new Set()
+      const profileItems = []
+      for (const item of res.reviews) {
+        if (!isPlainObject(item) || typeof item.nonce !== 'string') continue
+        if (typeof item.profile === 'string' && item.profile.trim() && item.profile.trim() !== currentProfile) {
+          continue
+        }
+        seen.add(item.nonce)
+        reviewsByNonce.set(item.nonce, item)
+        profileItems.push(item)
+      }
+      for (const existingNonce of [...reviewsByNonce.keys()]) {
+        if (!seen.has(existingNonce)) {
+          reviewsByNonce.delete(existingNonce)
+        }
+      }
+      for (const [dNonce, dInfo] of [...deliveriesByNonce.entries()]) {
+        if (dInfo.status === 'acknowledged') continue
+        const serverItem = reviewsByNonce.get(dNonce)
+        if (
+          !serverItem ||
+          serverItem.status !== 'decided' ||
+          serverItem.deliveryState === 'acknowledged' ||
+          (serverItem.deliveryMode || 'tool') !== 'async'
+        ) {
+          setStoredDelivery(dNonce, null)
+          deliveriesByNonce.set(dNonce, { status: 'acknowledged', error: null, payload: dInfo.payload })
+        }
+      }
+      notify()
+      for (const item of profileItems) {
+        if (item.status === 'decided' && item.deliveryMode === 'async') {
+          await attemptSubmitAndAck(item, { userInitiated: false })
+        }
+      }
+    } catch {
+      // Non-fatal polling recovery
+    }
+  }
+
+  const decideReview = async (review, decision) => {
+    if (disposed || !review || typeof review.nonce !== 'string' || typeof ctx?.rest !== 'function') {
+      return { ok: false, error: 'No active review.' }
+    }
+    const nonce = review.nonce
+    if (decidingNonce === nonce) {
+      return { ok: false, error: 'Decision already in flight.' }
+    }
+    decidingNonce = nonce
+    notify()
+    try {
+      const res = await ctx.rest('/review/decide', {
+        method: 'POST',
+        body: {
+          nonce,
+          decision,
+          sessionId: review.sessionId ?? undefined,
+          path: review.canonicalPath || review.file || undefined,
+          profile: getActiveProfileKey(),
+        },
+      })
+      if (disposed) return { ok: false, error: 'Plugin disposed.' }
+      reviewsByNonce.set(nonce, {
+        ...review,
+        ...res,
+        status: res.deliveryState === 'acknowledged' ? 'acknowledged' : 'decided',
+      })
+      const mode = res.deliveryMode || review.deliveryMode || 'tool'
+      if (res.deliveryState === 'acknowledged') {
+        setStoredDelivery(nonce, null)
+        deliveriesByNonce.set(nonce, { status: 'acknowledged', error: null, payload: res })
+        reviewsByNonce.delete(nonce)
+        notify()
+      } else if (res.alreadyDecided) {
+        if (mode === 'async') {
+          const targetSid =
+            typeof res.sessionId === 'string' && res.sessionId.trim() ? res.sessionId.trim() : ''
+          deliveriesByNonce.set(nonce, {
+            status: targetSid ? 'ambiguous' : 'missing_session',
+            error: targetSid
+              ? 'Review was already decided; delivery is pending elsewhere. Click Retry Submit to send again or Acknowledge Only to dismiss.'
+              : 'Review was already decided and has no target chat session ID. Acknowledge or Dismiss once handled.',
+            payload: res,
+          })
+        }
+        notify()
+      } else {
+        notify()
+        if (mode === 'async') {
+          await attemptSubmitAndAck(res, { userInitiated: false })
+        }
+      }
+      return { ok: true, res }
+    } catch (err) {
+      const parsed = parseErrorPayload(err, 'Failed to record review decision.')
+      return { ok: false, error: parsed.message, code: parsed.code }
+    } finally {
+      decidingNonce = null
+      notify()
+    }
+  }
+
+  const decideActiveReview = async (decision) => {
+    const target = getActiveReviewForDoc(activeDocPath, activeDocCanonical)
+    if (!target || target.status !== 'pending') {
+      return { ok: false, error: 'No active pending review for the current document.' }
+    }
+    return decideReview(target, decision)
+  }
+
+  const openActiveInApp = async () => {
+    if (typeof ctx?.rest !== 'function') return { ok: false, error: 'REST unavailable.' }
+    if (!activeDocPath) {
+      requestOpenDocument('', { reveal: true })
+      host?.revealPane?.(`${PLUGIN_ID}:${PANE_ID}`)
+      return { ok: false, error: 'No active Markdown document.' }
+    }
+    try {
+      await ctx.rest('/app/open', { method: 'POST', body: { path: activeDocPath } })
+      return { ok: true }
+    } catch (err) {
+      const parsed = parseErrorPayload(err, 'Failed to open in Imark.app.')
+      return { ok: false, error: parsed.message }
+    }
+  }
+
+  if (typeof ctx?.onEvent === 'function') {
+    const offOpened = ctx.onEvent('plugin.imark.review.opened', (ev) => {
+      const p = ev?.payload
+      if (!isPlainObject(p) || typeof p.nonce !== 'string') return
+      const currentProfile = getActiveProfileKey()
+      if (typeof p.profile === 'string' && p.profile.trim() && p.profile.trim() !== currentProfile) {
+        return
+      }
+      reviewsByNonce.set(p.nonce, {
+        nonce: p.nonce,
+        file: p.file || '',
+        canonicalPath: p.canonical_path || p.canonicalPath || '',
+        ephemeral: Boolean(p.ephemeral),
+        sessionId: p.session_id ?? p.sessionId ?? null,
+        profile: p.profile ?? currentProfile,
+        status: 'pending',
+        deliveryState: 'pending',
+      })
+      if (typeof p.file === 'string' && p.file.trim()) {
+        requestOpenDocument(p.file.trim(), { reveal: true })
+      } else {
+        notify()
+      }
+    })
+    if (typeof offOpened === 'function') unsubs.push(offOpened)
+
+    const offDecided = ctx.onEvent('plugin.imark.review.decided', (ev) => {
+      const p = ev?.payload
+      if (!isPlainObject(p) || typeof p.nonce !== 'string') return
+      const currentProfile = getActiveProfileKey()
+      if (typeof p.profile === 'string' && p.profile.trim() && p.profile.trim() !== currentProfile) {
+        return
+      }
+      const mode = p.deliveryMode || reviewsByNonce.get(p.nonce)?.deliveryMode || 'tool'
+      reviewsByNonce.set(p.nonce, {
+        ...(reviewsByNonce.get(p.nonce) || {}),
+        ...p,
+        deliveryMode: mode,
+        status: 'decided',
+      })
+      notify()
+      if (mode === 'async') {
+        void attemptSubmitAndAck({ ...p, deliveryMode: mode }, { userInitiated: false })
+      }
+    })
+    if (typeof offDecided === 'function') unsubs.push(offDecided)
+  }
+
+  if (typeof ctx?.setInterval === 'function') {
+    pollStop = ctx.setInterval(() => {
+      if (reviewsByNonce.size > 0 || hasOutstandingDeliveries()) {
+        void refreshPendingReviews()
+      }
+    }, POLL_INTERVAL_MS)
+  }
+
+  if (typeof ctx?.rest === 'function') {
+    void refreshPendingReviews()
+  }
+
+  const dispose = () => {
+    disposed = true
+    pollStop?.()
+    pollStop = null
+    for (const off of unsubs) {
+      try {
+        off()
+      } catch {
+        // Non-fatal
+      }
+    }
+    unsubs.length = 0
+    listeners.clear()
+    reviewsByNonce.clear()
+    deliveriesByNonce.clear()
+    dismissedNonces.clear()
+  }
+
+  return {
+    getState,
+    subscribe,
+    setHealth,
+    setActiveDoc,
+    consumePendingOpenDoc,
+    requestOpenDocument,
+    getActiveReviewForDoc,
+    refreshPendingReviews,
+    decideReview,
+    decideActiveReview,
+    attemptSubmitAndAck,
+    acknowledgeOnly,
+    dismissDelivery,
+    openActiveInApp,
+    dispose,
+  }
+}
+
+export function ImarkDirectiveCard({ attrs, ctx, runtime }) {
+  const validated = validateImarkDirectiveAttrs(attrs)
+  const [appStatus, setAppStatus] = useState(null)
+
+  if (!validated.ok) return null
+
+  const { file, line, title } = validated
+  const displayLabel = title || file
+
+  const handleOpenReader = () => {
+    runtime?.requestOpenDocument?.(file, { line, reveal: true })
+  }
+
+  const handleOpenApp = async () => {
+    if (typeof ctx?.rest !== 'function') return
+    try {
+      await ctx.rest('/app/open', { method: 'POST', body: { path: file } })
+      setAppStatus(null)
+    } catch (err) {
+      const parsed = parseErrorPayload(err, 'Failed to open in Imark.app.')
+      setAppStatus(parsed.message)
+    }
+  }
+
+  return jsxs('div', {
+    'data-testid': 'imark-directive-card',
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '6px',
+      padding: '8px 10px',
+      border: '1px solid var(--ui-border)',
+      borderRadius: '8px',
+      backgroundColor: 'var(--ui-bg-elevated)',
+      color: 'var(--ui-text)',
+      fontSize: '0.8125rem',
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' },
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
+            children: [
+              jsx(Codicon, { name: 'markdown' }),
+              jsx('strong', { style: { overflow: 'hidden', textOverflow: 'ellipsis' }, children: displayLabel }),
+              line !== null &&
+                jsx('span', {
+                  style: { color: 'var(--ui-text-secondary)', fontSize: '0.75rem' },
+                  children: `:${line}`,
+                }),
+            ],
+          }),
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: '6px' },
+            children: [
+              jsx(Button, {
+                variant: 'secondary',
+                size: 'sm',
+                'data-testid': 'imark-directive-open-reader',
+                onClick: handleOpenReader,
+                children: 'Open Reader',
+              }),
+              jsx(Button, {
+                variant: 'ghost',
+                size: 'sm',
+                'data-testid': 'imark-directive-open-app',
+                onClick: handleOpenApp,
+                children: 'Open in Imark.app',
+              }),
+            ],
+          }),
+        ],
+      }),
+      title &&
+        jsx('div', {
+          style: { color: 'var(--ui-text-secondary)', fontSize: '0.75rem' },
+          children: file,
+        }),
+      appStatus &&
+        jsx('div', {
+          style: { color: 'var(--ui-danger)', fontSize: '0.75rem' },
+          children: appStatus,
+        }),
+    ],
+  })
+}
+
+export function ImarkStatusIndicator({ runtime }) {
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    if (!runtime?.subscribe) return undefined
+    return runtime.subscribe(() => setTick((n) => n + 1))
+  }, [runtime])
+
+  const state = runtime?.getState?.() || { reviews: [], deliveries: [], activeDocPath: '' }
+  const failedOrAmbiguous = state.deliveries.filter(
+    (d) => d.status === 'submit_failed' || d.status === 'ambiguous' || d.status === 'missing_session',
+  )
+  const pendingReviews = state.reviews.filter((r) => r.status === 'pending')
+
+  let label = 'Imark'
+  let tone = null
+  if (failedOrAmbiguous.length > 0) {
+    label = `Imark: Retry delivery (${failedOrAmbiguous.length})`
+    tone = 'danger'
+  } else if (pendingReviews.length > 0) {
+    label =
+      pendingReviews.length === 1
+        ? 'Imark: Review pending'
+        : `Imark: ${pendingReviews.length} reviews pending`
+    tone = 'warning'
+  } else if (state.activeDocPath) {
+    const base = state.activeDocPath.split(/[\\/]/).pop() || state.activeDocPath
+    label = `Imark: ${base}`
+  }
+
+  return jsxs('button', {
+    type: 'button',
+    'data-testid': 'imark-statusbar',
+    'aria-label': 'Imark status',
+    onClick: () => {
+      try {
+        host?.revealPane?.(`${PLUGIN_ID}:${PANE_ID}`)
+      } catch {
+        // Non-fatal
+      }
+    },
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '5px',
+      background: 'transparent',
+      border: 'none',
+      color: 'var(--ui-text-secondary)',
+      cursor: 'pointer',
+      fontSize: '0.75rem',
+      padding: '2px 6px',
+    },
+    title: 'Open Imark reader pane',
+    children: [
+      tone && jsx(StatusDot, { tone }),
+      jsx('span', { children: label }),
+    ],
+  })
+}
+
+export function ImarkPane({ ctx, runtime }) {
   const themeState = typeof useTheme === 'function' ? useTheme() : { resolvedMode: 'light' }
   const resolvedMode = themeState?.resolvedMode === 'dark' ? 'dark' : 'light'
+
+  const [, setRuntimeTick] = useState(0)
+  useEffect(() => {
+    if (!runtime?.subscribe) return undefined
+    return runtime.subscribe(() => setRuntimeTick((n) => n + 1))
+  }, [runtime])
 
   const activeProfileAtom = host?.state?.profile
   const activeProfile =
@@ -845,6 +1582,7 @@ export function ImarkPane({ ctx }) {
   const [pendingFileSwitch, setPendingFileSwitch] = useState(null)
   const [staleConflict, setStaleConflict] = useState(null)
   const [actionStatus, setActionStatus] = useState(null)
+  const [docActiveReview, setDocActiveReview] = useState(null)
 
   const frameRef = useRef(null)
   const bootstrapCtrlRef = useRef(null)
@@ -1107,6 +1845,11 @@ export function ImarkPane({ ctx }) {
         setDocStamp(stamp)
         setNotes(nextNotes)
         setLocalImages(nextImages)
+        setDocActiveReview(isPlainObject(res.activeReview) ? res.activeReview : null)
+        runtime?.setActiveDoc?.(trimmed, canonical)
+        if (isPlainObject(res.activeReview)) {
+          void runtime?.refreshPendingReviews?.()
+        }
         setDocError(null)
         setDeferredReload(null)
         setPendingFileSwitch(null)
@@ -1368,6 +2111,24 @@ export function ImarkPane({ ctx }) {
     },
     [ctx, loadDocument, loadHealthAndShell, postRender],
   )
+
+  // Consume pending open requests from directive cards / review.opened / palette
+  const runtimeState = runtime?.getState?.() || {
+    reviews: [],
+    deliveries: [],
+    decidingNonce: null,
+    pendingOpenDoc: null,
+  }
+  useEffect(() => {
+    const req = runtime?.consumePendingOpenDoc?.()
+    if (req && req.path) {
+      void loadDocument(req.path, { preserveScroll: false, line: req.line })
+    }
+  }, [runtime, runtimeState.pendingOpenDoc, loadDocument])
+
+  useEffect(() => {
+    void runtime?.refreshPendingReviews?.()
+  }, [runtime, profileKey, activeEpoch])
 
   // Trigger a check immediately when pane becomes visible again
   useEffect(() => {
@@ -1936,6 +2697,30 @@ export function ImarkPane({ ctx }) {
     [notes],
   )
 
+  const activeReviewForDoc =
+    runtime?.getActiveReviewForDoc?.(activePath, activeCanonicalRef.current) ||
+    (docActiveReview &&
+    (!activeCanonicalRef.current ||
+      !docActiveReview.canonicalPath ||
+      docActiveReview.canonicalPath === activeCanonicalRef.current)
+      ? docActiveReview
+      : null)
+
+  const pendingDeliveries = runtimeState.deliveries.filter(
+    (d) => d.status === 'submit_failed' || d.status === 'ambiguous' || d.status === 'missing_session',
+  )
+
+  const handleReviewDecision = useCallback(
+    async (decision) => {
+      if (!activeReviewForDoc || !runtime?.decideReview) return
+      const res = await runtime.decideReview(activeReviewForDoc, decision)
+      if (!res?.ok && res?.error) {
+        setActionStatus({ kind: 'error', message: res.error })
+      }
+    },
+    [activeReviewForDoc, runtime],
+  )
+
   const frameTitle = activePath ? `Imark: ${activePath}` : 'Imark Document'
 
   return jsxs('div', {
@@ -2073,6 +2858,30 @@ export function ImarkPane({ ctx }) {
                     : 'Imark.app is not installed',
                   children: health.appAvailable ? 'Open in Imark.app' : 'Imark.app unavailable',
                 }),
+              activeReviewForDoc &&
+                activeReviewForDoc.status === 'pending' &&
+                jsxs(Fragment, {
+                  children: [
+                    jsx(Button, {
+                      variant: 'primary',
+                      size: 'sm',
+                      'data-testid': 'imark-approve-btn',
+                      disabled: runtimeState.decidingNonce === activeReviewForDoc.nonce,
+                      onClick: () => void handleReviewDecision('approve'),
+                      children:
+                        runtimeState.decidingNonce === activeReviewForDoc.nonce ? 'Approving…' : 'Approve',
+                    }),
+                    jsx(Button, {
+                      variant: 'secondary',
+                      size: 'sm',
+                      'data-testid': 'imark-send-back-btn',
+                      disabled: runtimeState.decidingNonce === activeReviewForDoc.nonce,
+                      onClick: () => void handleReviewDecision('request-changes'),
+                      children:
+                        runtimeState.decidingNonce === activeReviewForDoc.nonce ? 'Sending…' : 'Send Back',
+                    }),
+                  ],
+                }),
               isDirty &&
                 jsxs('span', {
                   style: { display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: 'auto', color: 'var(--ui-text-secondary)' },
@@ -2082,6 +2891,70 @@ export function ImarkPane({ ctx }) {
           }),
         ],
       }),
+
+      pendingDeliveries.map((delivery) =>
+        jsxs(
+          'div',
+          {
+            style: STYLES.conflictBanner,
+            role: 'alert',
+            'data-testid': 'imark-delivery-banner',
+            children: [
+              jsx('strong', {
+                children:
+                  delivery.error ||
+                  'Review decision could not be delivered to the target chat session.',
+              }),
+              jsxs('div', {
+                style: { display: 'flex', gap: '6px', flexWrap: 'wrap' },
+                children: [
+                  (delivery.status === 'submit_failed' || delivery.status === 'ambiguous') &&
+                    jsx(Button, {
+                      variant: 'primary',
+                      size: 'sm',
+                      'data-testid': 'imark-delivery-retry-btn',
+                      onClick: () =>
+                        void runtime?.attemptSubmitAndAck?.(delivery.payload, { userInitiated: true }),
+                      children:
+                        delivery.status === 'ambiguous' ? 'Retry Submit' : 'Retry',
+                    }),
+                  delivery.status === 'missing_session' &&
+                    typeof delivery.payload?.formattedPrompt === 'string' &&
+                    delivery.payload.formattedPrompt &&
+                    jsx(Button, {
+                      variant: 'secondary',
+                      size: 'sm',
+                      'data-testid': 'imark-delivery-copy-btn',
+                      onClick: () => {
+                        try {
+                          void navigator?.clipboard?.writeText?.(delivery.payload.formattedPrompt)
+                        } catch {
+                          // Non-fatal
+                        }
+                      },
+                      children: 'Copy prompt',
+                    }),
+                  jsx(Button, {
+                    variant: 'secondary',
+                    size: 'sm',
+                    'data-testid': 'imark-delivery-ack-btn',
+                    onClick: () => void runtime?.acknowledgeOnly?.(delivery.nonce),
+                    children: 'Acknowledge Only',
+                  }),
+                  jsx(Button, {
+                    variant: 'ghost',
+                    size: 'sm',
+                    'data-testid': 'imark-delivery-dismiss-btn',
+                    onClick: () => runtime?.dismissDelivery?.(delivery.nonce),
+                    children: 'Dismiss',
+                  }),
+                ],
+              }),
+            ],
+          },
+          `delivery-${delivery.nonce}`,
+        ),
+      ),
 
       jsxs('div', {
         children: [
@@ -2498,16 +3371,85 @@ const imarkPlugin = {
   name: 'Imark',
   register(ctx) {
     profileDocCache.clear()
+    const runtime = createImarkRuntime(ctx)
 
     ctx.register({
       id: PANE_ID,
       area: PANES_AREA,
       title: 'Imark',
       data: { placement: 'right', width: '540px' },
-      render: () => jsx(ImarkPane, { ctx }),
+      render: () => jsx(ImarkPane, { ctx, runtime }),
+    })
+
+    ctx.register({
+      id: 'imark-directive',
+      area: TRANSCRIPT_DIRECTIVE_AREA,
+      data: {
+        name: 'imark',
+        render: ({ attrs, sessionId, streaming }) =>
+          jsx(ImarkDirectiveCard, { attrs, sessionId, streaming, ctx, runtime }),
+      },
+    })
+
+    ctx.register({
+      id: 'statusbar',
+      area: STATUSBAR_AREAS.right,
+      order: 120,
+      render: () => jsx(ImarkStatusIndicator, { runtime }),
+    })
+
+    ctx.register({
+      id: 'palette-open-reader',
+      area: PALETTE_AREA,
+      data: {
+        id: 'imark.openReader',
+        label: 'Imark: Open Reader Pane',
+        keywords: ['imark', 'markdown', 'reader', 'review'],
+        run: () => {
+          try {
+            host?.revealPane?.(`${PLUGIN_ID}:${PANE_ID}`)
+          } catch {
+            // Non-fatal
+          }
+        },
+      },
+    })
+
+    ctx.register({
+      id: 'palette-open-app',
+      area: PALETTE_AREA,
+      data: {
+        id: 'imark.openInApp',
+        label: 'Imark: Open Active Document in Imark.app',
+        keywords: ['imark', 'app', 'macos', 'open'],
+        run: () => void runtime.openActiveInApp(),
+      },
+    })
+
+    ctx.register({
+      id: 'palette-approve-review',
+      area: PALETTE_AREA,
+      data: {
+        id: 'imark.approveReview',
+        label: 'Imark: Approve Active Review',
+        keywords: ['imark', 'approve', 'review'],
+        run: () => void runtime.decideActiveReview('approve'),
+      },
+    })
+
+    ctx.register({
+      id: 'palette-send-back-review',
+      area: PALETTE_AREA,
+      data: {
+        id: 'imark.sendBackReview',
+        label: 'Imark: Send Back Active Review',
+        keywords: ['imark', 'send back', 'revise', 'review'],
+        run: () => void runtime.decideActiveReview('request-changes'),
+      },
     })
 
     ctx.onDispose(() => {
+      runtime.dispose()
       profileDocCache.clear()
     })
   },
