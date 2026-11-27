@@ -20,7 +20,7 @@ Imark ships with a Claude Code plugin (`plugin/`) providing `/imark:imark-review
 2. **Native `Imark.app` Bridge (Automatic CLI/TUI Fallback & One-Click Handoff on macOS):**  
    Implements the exact `~/.imark/pending/<nonce>.json` handshake and `open -a Imark` launcher so CLI/TUI users on macOS — or Desktop users clicking **"Open in Imark.app"** — can review in the native macOS app (`/Applications/Imark.app` is already installed on this machine). Because both surfaces read and write the exact same `<!-- imark … -->` blocks in the `.md` file, switching between the Hermes frame and `Imark.app` is lossless.
 3. **Catalog-Publishable from Day One:**  
-   Zero Python third-party dependencies, MIT-clean vendored renderer assets, strict `agent.file_safety` path guards, unattended/cron run protection, and full compliance with all 20 Hermes Plugin Catalog admission rules (including clear differentiation from existing sidecar-based catalog plugins like `redline`).
+   Zero Python third-party dependencies, MIT-clean vendored renderer assets, strict `agent.file_safety` path guards, unattended/cron run protection, and clear differentiation from existing sidecar-based catalog plugins like `redline` (`hermes plugins doctor`, `hermes plugins validate`, and `validate_plugin_catalog.py` pass; rule-by-rule catalog compliance has not been certified).
 
 ---
 

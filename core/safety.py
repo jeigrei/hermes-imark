@@ -91,11 +91,14 @@ def _get_file_safety_guards() -> tuple[Callable[[str], str | None], Callable[...
     mod = sys.modules.get("agent.file_safety")
     if mod is None:
         try:
-            import agent.file_safety as mod  # type: ignore[no-redef]
+            from agent.file_safety import get_read_block_error, get_write_denied_error
         except ImportError as exc:
             raise SafetyError(f"agent.file_safety is unavailable: {exc}") from exc
-    read_guard = getattr(mod, "get_read_block_error", None)
-    write_guard = getattr(mod, "get_write_denied_error", None)
+        read_guard = get_read_block_error
+        write_guard = get_write_denied_error
+    else:
+        read_guard = getattr(mod, "get_read_block_error", None)
+        write_guard = getattr(mod, "get_write_denied_error", None)
     if not callable(read_guard) or not callable(write_guard):
         raise SafetyError("agent.file_safety is missing required guard functions")
     return (

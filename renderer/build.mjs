@@ -64,7 +64,7 @@ const result = await esbuild.build({
 const bundleCssPath = `${OUT}/bundle.css`
 const rawCss = readFileSync(bundleCssPath, 'utf8')
 const compactCss = rawCss.replace(
-  /,url\(data:font\/(?:woff|ttf);base64,[A-Za-z0-9+/=]*\) format\("(?:woff|truetype)"\)/g,
+  /,\s*url\(data:font\/(?:woff|ttf);base64,[A-Za-z0-9+/=]*\)\s*format\("(?:woff|truetype)"\)/g,
   '',
 )
 writeFileSync(bundleCssPath, compactCss, 'utf8')
@@ -245,31 +245,18 @@ const meta = {
   inputs: { ...mermaid.metafile.inputs, ...result.metafile.inputs },
   outputs: { ...mermaid.metafile.outputs, ...result.metafile.outputs },
 }
-writeFileSync('.esbuild-meta.json', JSON.stringify(meta))
 
-function bundledPackages(inputs) {
-  const names = new Set()
+function bundledPackageDirs(inputs) {
+  const dirs = new Set()
   for (const input of Object.keys(inputs)) {
     const at = input.lastIndexOf('node_modules/')
     if (at < 0) continue
+    const prefix = input.slice(0, at + 'node_modules/'.length)
     const rest = input.slice(at + 'node_modules/'.length).split('/')
-    names.add(rest[0].startsWith('@') ? `${rest[0]}/${rest[1]}` : rest[0])
+    const pkgName = rest[0].startsWith('@') ? `${rest[0]}/${rest[1]}` : rest[0]
+    dirs.add(`${prefix}${pkgName}`)
   }
-  return names
-}
-
-function* walkNodeModules(dir) {
-  if (!existsSync(dir)) return
-  for (const entry of readdirSync(dir)) {
-    if (entry.startsWith('.')) continue
-    const full = join(dir, entry)
-    if (entry.startsWith('@')) {
-      yield* walkNodeModules(full)
-      continue
-    }
-    const manifest = join(full, 'package.json')
-    if (existsSync(manifest)) yield { dir: full, manifest }
-  }
+  return [...dirs].sort()
 }
 
 const LICENCE_NAME_RE = /^(?:LICENSE|LICENCE|COPYING|UNLICENSE)(?:[.-].*)?$/i
@@ -292,14 +279,17 @@ function fenced(text) {
   return `${fence}\n${text}\n${fence}`
 }
 
-const inBundle = bundledPackages(meta.inputs)
 const found = new Map()
-for (const { dir, manifest } of walkNodeModules('node_modules')) {
+for (const dir of bundledPackageDirs(meta.inputs)) {
+  const manifest = join(dir, 'package.json')
+  if (!existsSync(manifest)) continue
   const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-  if (!pkg.name || !inBundle.has(pkg.name) || found.has(pkg.name)) continue
+  if (!pkg.name) continue
+  const key = `${pkg.name}@${pkg.version ?? ''}`
+  if (found.has(key)) continue
   const licence = typeof pkg.license === 'string' ? pkg.license : pkg.license?.type ?? 'see text'
   const url = pkg.homepage ?? pkg.repository?.url?.replace(/^git\+|\.git$/g, '') ?? ''
-  found.set(pkg.name, {
+  found.set(key, {
     name: pkg.name,
     version: pkg.version ?? '',
     licence,
@@ -308,7 +298,9 @@ for (const { dir, manifest } of walkNodeModules('node_modules')) {
   })
 }
 
-const list = [...found.values()].sort((a, b) => a.name.localeCompare(b.name))
+const list = [...found.values()].sort(
+  (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
+)
 const thirdPartyMd = `# Third-party licences
 
 This bundle includes the permissive third-party packages below (upstream Imark
@@ -329,6 +321,21 @@ ${p.text ? fenced(p.text) : '_No licence text shipped with the package._'}`,
 
 writeFileSync('THIRD-PARTY.md', thirdPartyMd, 'utf8')
 writeFileSync(`${OUT}/THIRD-PARTY.md`, thirdPartyMd, 'utf8')
+if (existsSync('../plugin.yaml')) {
+  const bodyWithoutHeading = thirdPartyMd.replace(/^# Third-party licences\n+/, '')
+  const rootThirdPartyMd = `# Third-Party Notices
+
+This plugin (\`hermes-imark\`) bundles the sandboxed Imark renderer derived from upstream **Imark** plus all ${list.length} permissive third-party npm packages included in \`renderer/dist/\`.
+
+## Upstream Imark
+
+MIT · https://github.com/migsilva89/imark
+
+${fenced(mitNotice)}
+
+${bodyWithoutHeading}`
+  writeFileSync('../THIRD-PARTY.md', rootThirdPartyMd, 'utf8')
+}
 if (existsSync('LICENSE')) {
   copyFileSync('LICENSE', `${OUT}/LICENSE`)
 }

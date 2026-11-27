@@ -1,0 +1,34 @@
+# DRAFT catalog entry for hermes-agent/plugin-catalog/imark.yaml
+# Not a publish-ready pin: replace `sha` with the immutable 40-hex release commit
+# before opening a PR to NousResearch/hermes-agent.
+name: imark
+title: Imark Markdown Review
+repo: https://github.com/jeigrei/hermes-imark
+# DRAFT PLACEHOLDER — replace with the immutable 40-hex release commit SHA.
+sha: "0000000000000000000000000000000000000000"
+subdir: ""
+version: "0.1.0"
+description: "Review and annotate Markdown plans, specs, and docs in a docked Hermes Desktop Imark frame or macOS Imark.app — inline <!-- imark --> notes live inside the .md file itself (unlike redline's <file><ext>.redline.json sidecar or annotary's $HERMES_ROOT/annotary/ store). Disclosure — reads and atomically writes .md/.markdown files (enforcing agent.file_safety guards, no hardlinks/FIFOs/protected symlinks), reads local image files referenced by the Markdown document (magic-byte checked, 5 MiB per image, 20 MiB per document), writes transient review-handshake files to ~/.imark/pending (or $IMARK_PENDING_DIR), optionally launches macOS Imark.app shell-free via /usr/bin/open -a Imark, fetches pending reviews from the local backend at Desktop load, then polls every 5 s while a review or delivery is outstanding (pane open or not), and re-checks the open document every 5 s while the pane is visible, and submits review decisions into the active Hermes Desktop composer turn. No external PyPI runtime dependencies, no telemetry, and no self-updater."
+maintainer: jeigrei
+tier: community
+category: desktop
+requires_hermes: ">=0.23.0"
+docs_url: https://github.com/jeigrei/hermes-imark#readme
+readme: true
+platforms:
+  - macos
+  - linux
+known_issues:
+  - "Windows is unsupported (core/handshake.py uses POSIX fcntl/flock at import time)."
+  - "Imark.app native launch is macOS-only; Linux is untested."
+  - "Optimistic Stamp(size, mtime_ns) concurrency is not a cross-process kernel lock; a narrow TOCTOU window exists before os.replace."
+capabilities:
+  provides_tools:
+    - imark_open
+    - imark_review
+    - imark_notes
+    - imark_resolve
+  provides_hooks:
+    - post_tool_call
+  provides_middleware: []
+  requires_env: []

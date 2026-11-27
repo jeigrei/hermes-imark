@@ -28,7 +28,7 @@ Third-party dependency licences are listed in THIRD-PARTY.md (dist/THIRD-PARTY.m
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'sha256-njVo7/EN3O3AMm9eeX/99szvUytsnxbzGK+deEWIu+I=' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'sha256-9QTc/qf09OxH7gL7BSRaU4Q9MUfSP1oE21gs12l0ujA=' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';" />
     <title>Imark</title>
     <style>
       #imark-bootstrap-status {
@@ -88,7 +88,7 @@ Third-party dependency licences are listed in THIRD-PARTY.md (dist/THIRD-PARTY.m
   const SESSION_ID_RE = /^[A-Za-z0-9_-]{16,128}$/
 
   // Pinned at build time by renderer/build.mjs (exact order, id, kind, mime, sha256, byteLength).
-  const EXPECTED_PARTS = Object.freeze([{"id":"bundle.css","kind":"css","mime":"text/css","sha256":"c5ff488d4b989ff6d3bfcf37a08fae79fb3ca80504be7386a9918b9d8e64ed3b","byteLength":1489216},{"id":"mermaid.js","kind":"js","mime":"text/javascript","sha256":"fe39e4f68e76fc7c477377097dbd1f204cca7df59b02ac7fb577a4ca26ae6856","byteLength":7300454},{"id":"bundle.js","kind":"js","mime":"text/javascript","sha256":"d80ba063e7010b3604e042dc78f0590e72a972d42460c9c09d03a87ec6c0b771","byteLength":3547312}].map((p) => Object.freeze(p)))
+  const EXPECTED_PARTS = Object.freeze([{"id":"bundle.css","kind":"css","mime":"text/css","sha256":"c1911718b842154a1dd9c9b4390a9ecd4def6127c770446f5e5322ec9771a017","byteLength":398144},{"id":"mermaid.js","kind":"js","mime":"text/javascript","sha256":"fe39e4f68e76fc7c477377097dbd1f204cca7df59b02ac7fb577a4ca26ae6856","byteLength":7300454},{"id":"bundle.js","kind":"js","mime":"text/javascript","sha256":"d80ba063e7010b3604e042dc78f0590e72a972d42460c9c09d03a87ec6c0b771","byteLength":3547312}].map((p) => Object.freeze(p)))
 
   const statusEl = document.getElementById('imark-bootstrap-status')
   const titleEl = document.getElementById('imark-bootstrap-title')
