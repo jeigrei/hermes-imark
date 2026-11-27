@@ -1014,3 +1014,27 @@ class PluginApiTests(unittest.TestCase):
 
         notes = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)}).json()["notes"]
         self.assertEqual(len(notes), ins_200s)
+
+    def test_doc_stat_canonical_path_and_ascii_mtime_ns_str(self) -> None:
+        doc = self._write_doc("stat_target.md", "# Stat\n\nBody.\n")
+        read_res = self.client.post("/api/plugins/imark/doc/read", json={"path": str(doc)})
+        self.assertEqual(read_res.status_code, 200)
+        read_data = read_res.json()
+        self.assertEqual(read_data["canonicalPath"], str(doc.resolve()))
+
+        stat_res = self.client.post("/api/plugins/imark/doc/stat", json={"path": str(doc)})
+        self.assertEqual(stat_res.status_code, 200)
+        stat_data = stat_res.json()
+        self.assertEqual(stat_data["canonicalPath"], str(doc.resolve()))
+        self.assertEqual(stat_data["stamp"], read_data["stamp"])
+
+        missing_res = self.client.post("/api/plugins/imark/doc/stat", json={"path": str(self.tmp / "missing.md")})
+        self.assertEqual(missing_res.status_code, 404)
+
+        bad_stamp = dict(read_data["stamp"])
+        bad_stamp["mtime_ns_str"] = "١٢٣"
+        bad_save = self.client.post(
+            "/api/plugins/imark/doc/save",
+            json={"path": str(doc), "text": "# Updated\n", "stamp": bad_stamp},
+        )
+        self.assertEqual(bad_save.status_code, 400)

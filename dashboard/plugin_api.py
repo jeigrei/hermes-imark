@@ -159,6 +159,7 @@ class StampPayload(BaseModel):
 
     size: int
     mtime_ns: int
+    mtime_ns_str: str | None = None
 
 
 class PathPayload(BaseModel):
@@ -249,7 +250,18 @@ def _require_non_empty_path(raw_path: str) -> str:
 
 
 def _stamp_arg(stamp: StampPayload) -> dict[str, int]:
-    return {"size": stamp.size, "mtime_ns": stamp.mtime_ns}
+    mtime_ns = stamp.mtime_ns
+    if stamp.mtime_ns_str is not None:
+        if not re.fullmatch(r"[0-9]{1,20}", stamp.mtime_ns_str):
+            raise ValueError("'stamp.mtime_ns_str' must be a non-negative ASCII integer string.")
+        mtime_ns = int(stamp.mtime_ns_str)
+    return {"size": stamp.size, "mtime_ns": mtime_ns}
+
+
+def _serialize_stamp(stamp: Any) -> dict[str, Any]:
+    d = stamp.to_dict()
+    d["mtime_ns_str"] = str(d["mtime_ns"])
+    return d
 
 
 def _get_doc_lock(canonical: Path) -> threading.RLock:
@@ -479,6 +491,32 @@ def get_renderer_shell() -> dict[str, Any] | JSONResponse:
     return _error_response(404, "renderer_not_shipped", "Imark renderer shell is not shipped yet.")
 
 
+@router.post("/doc/stat", response_model=None)
+def post_doc_stat(payload: PathPayload) -> dict[str, Any] | JSONResponse:
+    try:
+        path = _require_non_empty_path(payload.path)
+        canonical = _safety_mod.resolve_guarded_path(path, write=False)
+        try:
+            st = os.lstat(canonical)
+        except OSError as exc:
+            raise _safety_mod.UnreadableError(f"Unable to stat '{canonical}': {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise _safety_mod.UnreadableError(f"Unable to read '{canonical}': target is not a regular file.")
+        if st.st_nlink != 1:
+            raise _safety_mod.SafetyError(
+                f"Refusing to read '{canonical}': hardlinked file (st_nlink={st.st_nlink}) is not allowed."
+            )
+        stamp = _safety_mod.Stamp(size=st.st_size, mtime_ns=st.st_mtime_ns)
+    except Exception as exc:
+        return _handle_core_exception(exc)
+
+    return {
+        "ok": True,
+        "canonicalPath": str(canonical),
+        "stamp": _serialize_stamp(stamp),
+    }
+
+
 @router.post("/doc/read", response_model=None)
 def post_doc_read(payload: PathPayload) -> dict[str, Any] | JSONResponse:
     try:
@@ -492,8 +530,9 @@ def post_doc_read(payload: PathPayload) -> dict[str, Any] | JSONResponse:
 
     return {
         "ok": True,
+        "canonicalPath": str(canonical),
         "content": content,
-        "stamp": stamp.to_dict(),
+        "stamp": _serialize_stamp(stamp),
         "notes": notes,
         "activeReview": active_review,
         "localImages": local_images,
@@ -516,7 +555,7 @@ def post_doc_save(payload: DocSavePayload) -> dict[str, Any] | JSONResponse:
 
     return {
         "ok": True,
-        "stamp": res["stamp"].to_dict(),
+        "stamp": _serialize_stamp(res["stamp"]),
     }
 
 
@@ -549,7 +588,7 @@ def post_comment_insert(payload: CommentInsertPayload) -> dict[str, Any] | JSONR
 
     return {
         "ok": True,
-        "stamp": res["stamp"].to_dict(),
+        "stamp": _serialize_stamp(res["stamp"]),
         "index": res["index"],
     }
 
@@ -576,7 +615,7 @@ def post_comment_update(payload: CommentUpdatePayload) -> dict[str, Any] | JSONR
 
     return {
         "ok": True,
-        "stamp": res["stamp"].to_dict(),
+        "stamp": _serialize_stamp(res["stamp"]),
         "updated": res["updated"],
     }
 
@@ -600,7 +639,7 @@ def post_comment_remove(payload: CommentRemovePayload) -> dict[str, Any] | JSONR
 
     return {
         "ok": True,
-        "stamp": res["stamp"].to_dict(),
+        "stamp": _serialize_stamp(res["stamp"]),
         "removed": res["removed"],
     }
 
@@ -632,7 +671,7 @@ def post_comment_resolve(payload: CommentResolvePayload) -> dict[str, Any] | JSO
 
     return {
         "ok": True,
-        "stamp": res["stamp"].to_dict(),
+        "stamp": _serialize_stamp(res["stamp"]),
         "resolvedCount": res["resolved_count"],
         "resolvedLines": [idx + 1 for idx in res["resolved_lines"]],
     }
@@ -657,7 +696,7 @@ def post_task_toggle(payload: TaskTogglePayload) -> dict[str, Any] | JSONRespons
 
     return {
         "ok": True,
-        "stamp": res["stamp"].to_dict(),
+        "stamp": _serialize_stamp(res["stamp"]),
         "line": res["line"],
         "checked": res["checked"],
     }
@@ -680,7 +719,7 @@ def post_doc_undo(payload: DocUndoPayload) -> dict[str, Any] | JSONResponse:
 
     return {
         "ok": True,
-        "stamp": res["stamp"].to_dict(),
+        "stamp": _serialize_stamp(res["stamp"]),
         "restored": res["restored"],
     }
 
